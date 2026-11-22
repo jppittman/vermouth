@@ -347,6 +347,9 @@ extern int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
                          const struct bitmap_font_size *size );
 extern UINT font_init(void);
 extern const struct font_backend_funcs *init_freetype_lib(void);
+#ifdef HAVE_VERMOUTH_FONT
+extern const struct font_backend_funcs *init_vermouth_font(void);  /* libs/vermouth-font */
+#endif
 
 /* opentype.c */
 

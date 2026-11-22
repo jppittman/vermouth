@@ -1,0 +1,24 @@
+[package]
+name = "vermouth-font"
+version = "0.1.0"
+edition = "2021"
+description = "Wine win32u font backend in Rust (fontations + zeno), replacing FreeType"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+name = "vermouth_font"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+skrifa = "0.50"
+zeno = "0.3"
+
+[build-dependencies]
+bindgen = "0.73"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+panic = "unwind"
