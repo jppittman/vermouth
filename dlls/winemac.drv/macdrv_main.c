@@ -44,6 +44,7 @@ C_ASSERT(NUM_EVENT_TYPES <= sizeof(macdrv_event_mask) * 8);
 
 int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
 bool capture_displays_for_fullscreen = false;
+bool retold_notch_safe_fullscreen = false;
 BOOL allow_vsync = TRUE;
 BOOL allow_set_gamma = TRUE;
 /* CrossOver Hack 10912: Mac Edit menu */
@@ -309,6 +310,16 @@ static void setup_options(void)
             appkey = reg_open_key(tmpkey, buffer, lstrlenW(buffer) * sizeof(WCHAR));
             NtClose(tmpkey);
         }
+    }
+
+    /* Opt in only through this executable's private AppDefaults key. */
+    {
+        static const WCHAR retoldW[] = {'A','o','M','R','T','_','s','.','e','x','e',0};
+        if (!wcsicmp(appname, retoldW) && appkey &&
+            !get_config_key(0, appkey, "RetoldNotchSafeFullscreen", buffer, sizeof(buffer)))
+            retold_notch_safe_fullscreen = IS_OPTION_TRUE(buffer[0]);
+        if (!wcsicmp(appname, retoldW))
+            fprintf(stderr, "Retold notch driver opt-in=%u appkey=%u\n", retold_notch_safe_fullscreen, !!appkey);
     }
 
     if (!get_config_key(hkey, appkey, "WindowsFloatWhenInactive", buffer, sizeof(buffer)))

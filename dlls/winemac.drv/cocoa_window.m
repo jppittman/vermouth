@@ -1910,10 +1910,31 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
                                forWindow:self];
     }
 
+    - (BOOL) retoldNotchSafeFullscreen
+    {
+        if (!retold_notch_safe_fullscreen) return NO;
+        NSRect rect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+        for (NSScreen* screen in [NSScreen screens])
+        {
+            CGFloat top = screen.safeAreaInsets.top;
+            if (top <= 0) continue;
+            NSRect safe = screen.frame;
+            safe.size.height -= top;
+            static unsigned diagnostics;
+            if (diagnostics++ < 8)
+                fprintf(stderr, "Retold notch rect=%.0f,%.0f %.0fx%.0f safe=%.0f,%.0f %.0fx%.0f\n", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, safe.origin.x, safe.origin.y, safe.size.width, safe.size.height);
+            if (fabs(rect.origin.x - safe.origin.x) <= 1 &&
+                fabs(rect.origin.y - safe.origin.y) <= 1 &&
+                fabs(rect.size.width - safe.size.width) <= 1 &&
+                fabs(rect.size.height - safe.size.height) <= 1) return YES;
+        }
+        return NO;
+    }
+
     - (void) updateFullscreen
     {
         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
-        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
+        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && (screen_covered_by_rect(contentRect, [NSScreen screens]) || [self retoldNotchSafeFullscreen]);
 
         if (nowFullscreen != fullscreen)
         {

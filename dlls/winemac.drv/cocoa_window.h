@@ -102,6 +102,7 @@
 
     - (NSInteger) minimumLevelForActive:(BOOL)active;
     - (void) updateFullscreen;
+    - (BOOL) retoldNotchSafeFullscreen;
 
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;

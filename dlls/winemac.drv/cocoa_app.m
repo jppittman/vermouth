@@ -816,6 +816,36 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) updateFullscreenWindows
     {
+        if (retold_notch_safe_fullscreen)
+        {
+            static BOOL applied;
+            static NSApplicationPresentationOptions savedOptions;
+            BOOL safeFullscreen = NO;
+            if ([NSApp isActive])
+                for (WineWindow* window in [NSApp windows])
+                    if ([window isKindOfClass:[WineWindow class]] && [window isVisible] &&
+                        ![window isMiniaturized] && [window isOnActiveSpace] &&
+                        [window retoldNotchSafeFullscreen]) { safeFullscreen = YES; break; }
+            static unsigned diagnostics;
+            if (diagnostics++ < 8)
+                fprintf(stderr, "Retold notch presentation active=%u safe=%u\n", [NSApp isActive], safeFullscreen);
+            if (safeFullscreen)
+            {
+                if (!applied) savedOptions = [NSApp presentationOptions];
+                NSApplicationPresentationOptions options = savedOptions;
+                options &= ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar);
+                options |= NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+                [NSApp setPresentationOptions:options];
+                if (!applied) fprintf(stderr, "Retold notch-safe fullscreen active; presentation options=%lu\n", (unsigned long)[NSApp presentationOptions]);
+                applied = YES;
+            }
+            else if (applied)
+            {
+                [NSApp setPresentationOptions:savedOptions];
+                fprintf(stderr, "Retold notch-safe fullscreen presentation restored\n");
+                applied = NO;
+            }
+        }
         if (capture_displays_for_fullscreen && [NSApp isActive])
         {
             BOOL anyFullscreen = FALSE;
