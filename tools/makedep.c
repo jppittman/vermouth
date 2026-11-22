@@ -213,6 +213,7 @@ struct makefile
     const char     *testdll;
     const char     *extlib;
     const char     *staticlib;
+    const char     *cargolib;
     const char     *importlib;
     const char     *unixlib;
     int             data_only;
@@ -2149,6 +2150,9 @@ static struct makefile *get_static_lib( const char *name, unsigned int arch )
  */
 static const char *get_native_unix_lib( const struct makefile *make, const char *name )
 {
+    if (make->cargolib && !make->disabled[0] && !strncmp( make->cargolib, "lib", 3 ) &&
+        !strncmp( make->cargolib + 3, name, strlen(name) ) && !strcmp( make->cargolib + 3 + strlen(name), ".a" ))
+        return obj_dir_path( make, make->cargolib );
     if (!make->unixlib) return NULL;
     if (strncmp( make->unixlib, name, strlen(name) )) return NULL;
     if (make->unixlib[strlen(name)] != '.') return NULL;
@@ -3727,6 +3731,32 @@ static void output_unix_lib( struct makefile *make )
 
 
 /*******************************************************************
+ *         output_cargo_lib
+ *
+ * A native static library built by cargo from the Cargo.toml next to the
+ * Makefile.in. Cargo tracks its own dependencies, so it always runs, and the
+ * library is only copied when it changed so that dependents don't relink.
+ */
+static void output_cargo_lib( struct makefile *make )
+{
+    const char *lib = obj_dir_path( make, make->cargolib );
+    const char *target_dir = obj_dir_path( make, "target" );
+    const char *stamp = obj_dir_path( make, "cargo-build" );
+
+    if (make->disabled[0]) return;
+    strarray_add( &make->all_targets[0], make->cargolib );
+    strarray_add_uniq( &make->phony_targets, stamp );
+    output( "%s:\n", stamp );
+    output( "%s: %s\n", lib, stamp );
+    output( "\t+%sWINE_SRCDIR=\"$$(cd %s && pwd)\" WINE_BUILDDIR=\"$$(pwd)\" CARGO_TARGET_DIR=\"$$(pwd)/%s\" "
+            "$(CARGO) build --release --manifest-path %s $(RUST_TARGET:%%=--target %%)\n",
+            cmd_prefix( "CARGO" ), root_src_dir_path( "." ), target_dir, src_dir_path( make, "Cargo.toml" ));
+    output( "\t@cmp -s %s/$(RUST_TARGET)/release/%s $@ || cp %s/$(RUST_TARGET)/release/%s $@\n",
+            target_dir, make->cargolib, target_dir, make->cargolib );
+}
+
+
+/*******************************************************************
  *         output_static_lib
  */
 static void output_static_lib( struct makefile *make, unsigned int arch )
@@ -4065,7 +4095,8 @@ static void output_sources( struct makefile *make )
         output( "\n" );
     }
 
-    if (make->staticlib)
+    if (make->cargolib) output_cargo_lib( make );
+    else if (make->staticlib)
     {
         for (arch = 0; arch < archs.count; arch++)
             if (is_multiarch( arch ) || (so_dll_supported && !make->extlib))
@@ -4537,6 +4568,7 @@ static void load_sources( struct makefile *make )
     make->module        = get_expanded_make_variable( make, "MODULE" );
     make->testdll       = get_expanded_make_variable( make, "TESTDLL" );
     make->staticlib     = get_expanded_make_variable( make, "STATICLIB" );
+    make->cargolib      = get_expanded_make_variable( make, "CARGOLIB" );
     make->importlib     = get_expanded_make_variable( make, "IMPORTLIB" );
     make->extlib        = get_expanded_make_variable( make, "EXTLIB" );
     if (unix_lib_supported) make->unixlib = get_expanded_make_variable( make, "UNIXLIB" );

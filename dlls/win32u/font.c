@@ -24,6 +24,8 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
 #include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -6825,6 +6827,10 @@ UINT font_init(void)
     if (!dpi) return 96;
     update_codepage( dpi );
 
+#ifdef HAVE_VERMOUTH_FONT
+    /* the Rust backend; WINE_FONT_BACKEND=freetype selects FreeType instead */
+    if (!(font_funcs = init_vermouth_font()))
+#endif
     if (!(font_funcs = init_freetype_lib()))
         return dpi;
 

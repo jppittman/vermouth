@@ -4,7 +4,7 @@ UNIXLIB   = win32u.so
 IMPORTLIB = win32u
 IMPORTS   = ntdll
 UNIX_CFLAGS  = $(FREETYPE_CFLAGS) $(FONTCONFIG_CFLAGS)
-UNIX_LIBS    = $(CORETEXT_LIBS) $(APPKIT_LIBS) $(PTHREAD_LIBS) -lm
+UNIX_LIBS    = $(VERMOUTH_FONT_LIBS) $(CORETEXT_LIBS) $(APPKIT_LIBS) $(PTHREAD_LIBS) -lm
 
 EXTRADLLFLAGS = -nodefaultlibs
 
@@ -52,6 +52,7 @@ SOURCES = \
 	syscall.c \
 	sysparams.c \
 	systray.c \
+	vermouth_font.c \
 	vertical.c \
 	vulkan.c \
 	window.c \
