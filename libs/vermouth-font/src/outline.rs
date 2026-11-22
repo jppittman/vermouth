@@ -366,14 +366,15 @@ impl OutlineWriter<'_> {
     }
     fn begin_polygon(&mut self, start: Vector) -> usize {
         let at = self.needed;
-        self.write_at(at, TT_POLYGON_TYPE);
-        self.write_at(at + 4 + 4, to_pointfx(start)); /* dwType, cb, pfxStart */
+        /* TTPOLYGONHEADER: cb, dwType, pfxStart */
+        self.write_at(at + 4, TT_POLYGON_TYPE);
+        self.write_at(at + 8, to_pointfx(start));
         self.needed += HEADER_SIZE;
         at
     }
     fn end_polygon(&mut self, at: usize) {
         let cb = (self.needed - at) as u32;
-        self.write_at(at + 4, cb);
+        self.write_at(at, cb);
     }
     fn curve(&mut self, kind: u16, pts: &[Vector]) {
         let at = self.needed;
@@ -531,7 +532,8 @@ mod tests {
         assert_eq!(n, HEADER_SIZE + CURVE_SIZE + 2 * POINTFX_SIZE);
         let mut buf = vec![0u8; n];
         assert_eq!(native_outline(&o, Some(&mut buf)), n);
-        assert_eq!(u32::from_ne_bytes(buf[0..4].try_into().unwrap()), TT_POLYGON_TYPE);
-        assert_eq!(u32::from_ne_bytes(buf[4..8].try_into().unwrap()) as usize, n);
+        let h = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const TTPOLYGONHEADER) };
+        assert_eq!(h.dwType, TT_POLYGON_TYPE);
+        assert_eq!(h.cb as usize, n);
     }
 }
