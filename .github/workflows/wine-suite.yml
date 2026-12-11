@@ -1,0 +1,98 @@
+# Builds vermouth for x86_64 Linux and runs Wine's whole conformance suite
+# on it, `runs` times over, each run split into 4 shards. Every test job
+# uploads one directory of per-test-file records (see ci/winetest-runner).
+# Called by pr.yml (one run) and main.yml (three runs, the baseline).
+#
+# With `ci-ref` set (PRs: the base commit), the build scripts, test runner
+# and shard script come from that commit's ci/, not the tree under test, so
+# a PR cannot change how its own results are produced. A PR's ci/ changes
+# take effect once merged; until then they are covered by the `rust` job.
+name: wine-suite
+
+on:
+  workflow_call:
+    inputs:
+      runs:
+        type: string
+        default: "[1]"
+      ci-ref:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      - name: Install dependencies
+        run: ci/build/apt-deps.sh
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ github.sha }}
+          restore-keys: ccache-linux-
+      - name: Build
+        run: |
+          ccache -z -M 4G
+          ci/build/linux.sh
+          ccache -s
+      # Only main writes the cache, so PRs cannot evict or poison it.
+      - uses: actions/cache/save@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ github.sha }}
+      - name: Pack runnable tree
+        run: ci/build/pack-tree.sh /tmp/tree.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tree-linux
+          path: /tmp/tree.tar.zst
+          retention-days: 30
+          compression-level: 0
+
+  test-linux:
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(inputs.runs) }}
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      - name: Install dependencies
+        run: ci/build/apt-deps.sh
+      - uses: actions/download-artifact@v4
+        with: { name: tree-linux, path: /tmp }
+      - name: Unpack tree
+        run: mkdir -p "$RUNNER_TEMP/tree" && zstd -dc /tmp/tree.tar.zst | tar -xf - -C "$RUNNER_TEMP/tree" && rm /tmp/tree.tar.zst
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-nextest }
+      - name: Start X and audio
+        run: ci/build/xorg-dummy.sh :0
+      - name: Run shard ${{ matrix.shard }} of 4
+        run: ci/run-shard.sh "$RUNNER_TEMP/tree" "$RUNNER_TEMP/wt" "${{ matrix.shard }}/4"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: records-r${{ matrix.run }}-s${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/wt/records
+            ${{ runner.temp }}/wt/logs
+          retention-days: 30

@@ -1,0 +1,41 @@
+# Builds vermouth for x86_64 macOS (native, on an Intel runner). Build only
+# for now; macOS conformance runs come in a later phase. Only main writes
+# the ccache, so PRs cannot evict or poison it.
+name: build-macos
+
+on:
+  workflow_call:
+    inputs:
+      ci-ref:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      - name: Install dependencies
+        run: brew install bison flex mingw-w64 ccache pkgconf freetype gnutls
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-${{ github.sha }}
+          restore-keys: ccache-macos-
+      - name: Build
+        run: |
+          ccache -z -M 4G
+          ci/build/macos.sh
+          ccache -s
+      - uses: actions/cache/save@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-${{ github.sha }}

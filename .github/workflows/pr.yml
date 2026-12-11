@@ -1,0 +1,173 @@
+# The merge gate. The one required check is the `gate` job: it runs even
+# when a job it needs failed or was skipped, and fails unless every one of
+# them succeeded, so a broken or skipped job can never let a PR through.
+#
+# Conformance: the PR's build runs Wine's whole suite once; `wtgate check`
+# compares every test file with the envelope of main's own runs for the
+# PR's base commit (main.yml): state, failing checks and how often each
+# fails, failure/executed/todo counts, skips. Anything outside it is re-run
+# on both builds side by side, and only what the PR build reproduces and
+# main's does not blocks. Build scripts, runner and gate tool all come from
+# the base commit's ci/, so a PR is judged by the rules already on main.
+#
+# Known limit: this file itself runs from the PR. Every merged change to
+# the gate is logged to the ci-audit issue (main.yml), and main.yml checks
+# each merge against its parent, so a gate weakened in a PR is caught on
+# the next regression that reaches main.
+name: pr
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: ci/build/apt-deps.sh flex bison libclang-dev
+      - name: Configure (for crates that bind to Wine headers)
+        run: ./configure -q --enable-win64 --without-x --without-freetype --without-mingw --with-vermouth-font
+      - run: ci/rust-lint.sh
+
+  suite:
+    uses: ./.github/workflows/wine-suite.yml
+    with:
+      ci-ref: ${{ github.event.pull_request.base.sha }}
+
+  build-macos:
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      ci-ref: ${{ github.event.pull_request.base.sha }}
+
+  gate:
+    if: always()
+    needs: [rust, suite, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Every job must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'length == 3 and all(.[]; .result == "success")' >/dev/null
+
+      - uses: actions/checkout@v4
+        with: { path: pr-src, fetch-depth: 0 }
+
+      # A PR changes either the gate (ci/, workflows, toolchain pin) or the
+      # product, never both: gate changes only take effect after merge, so
+      # a mixed PR's product half would be judged by rules it also rewrites.
+      - name: Gate and product changes are separate PRs
+        working-directory: pr-src
+        run: |
+          files=$(git diff --name-only "$BASE" HEAD)
+          gate=$(grep -E '^(\.github/|ci/|rust-toolchain\.toml$)' <<<"$files" || true)
+          product=$(grep -vE '^(\.github/|ci/|rust-toolchain\.toml$)' <<<"$files" || true)
+          if [ -n "$gate" ] && [ -n "$product" ]; then
+            echo "::error::This PR changes both the CI gate and the product. Split it: gate files:"
+            echo "$gate"; exit 1
+          fi
+
+      - name: Find main's results for the base commit
+        id: base
+        run: |
+          # Any main.yml run for exactly this commit (push or a manual re-run)
+          # whose `baseline` job succeeded. (The run as a whole may be red, e.g.
+          # after an escape; the PR fixing that must still be judged.) Wait
+          # while one is still going.
+          ok=
+          for i in $(seq 90); do
+            # Unreadable (e.g. main.yml not on main yet) reads as "no runs";
+            # that is safe because the bootstrap check below still requires
+            # the base to predate the gate.
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$BASE&per_page=20" --jq '.workflow_runs' 2>/dev/null || echo '[]')
+            for id in $(jq -r '.[].id' <<<"$runs"); do
+              done_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "baseline" and .conclusion == "success")] | length')
+              if [ "$done_ok" -gt 0 ]; then ok=$id; break; fi
+            done
+            [ -n "$ok" ] && break
+            busy=$(jq -r 'map(select(.status != "completed")) | length' <<<"$runs")
+            [ "$busy" -gt 0 ] || break
+            echo "main.yml for $BASE still running; waiting"; sleep 60
+          done
+          if [ -n "$ok" ]; then echo "run=$ok" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git -C pr-src cat-file -e "$BASE:ci/winetest-runner/src/gate.rs" 2>/dev/null; then
+            echo "::error::main has no successful main.yml run for $BASE. Run main.yml for that commit (Actions > main > Run workflow) and re-run this check."
+            exit 1
+          fi
+          echo "bootstrap=1" >> "$GITHUB_OUTPUT"
+          echo "::notice::Bootstrap: the base commit predates the gate, so there is no baseline. Conformance is not compared for this PR; every other job still had to pass."
+
+      - uses: actions/checkout@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          ref: ${{ env.BASE }}
+          path: base-src
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - name: Install dependencies
+        if: steps.base.outputs.bootstrap != '1'
+        run: base-src/ci/build/apt-deps.sh
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with: { name: tree-linux, path: dl/pr }
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with: { pattern: records-r1-s*, path: dl/records }
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          name: tree-linux
+          path: dl/base
+          run-id: ${{ steps.base.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          name: baseline
+          path: dl/baseline
+          run-id: ${{ steps.base.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Unpack
+        if: steps.base.outputs.bootstrap != '1'
+        run: |
+          for side in pr base; do
+            mkdir -p "$RUNNER_TEMP/$side" && zstd -dc "dl/$side/tree.tar.zst" | tar -xf - -C "$RUNNER_TEMP/$side"
+            rm "dl/$side/tree.tar.zst"
+          done
+          mkdir -p records && find dl/records -path '*/records/*.json' -exec cp {} records/ \;
+          echo "$(ls records | wc -l) PR records"
+      - uses: taiki-e/install-action@v2
+        if: steps.base.outputs.bootstrap != '1'
+        with: { tool: cargo-nextest }
+      - name: Start X (one display per build) and audio
+        if: steps.base.outputs.bootstrap != '1'
+        run: base-src/ci/build/xorg-dummy.sh :0 && base-src/ci/build/xorg-dummy.sh :1
+      - name: Compare with main and confirm
+        if: steps.base.outputs.bootstrap != '1'
+        working-directory: base-src/ci/winetest-runner
+        run: |
+          export WINETEST_TREE="$RUNNER_TEMP/pr" WINETEST_DISPLAY=:0 WTGATE_BASE_DISPLAY=:1
+          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+          cargo run -q --locked --release --bin wtgate -- check \
+            --baseline "$GITHUB_WORKSPACE/dl/baseline/baseline.json" \
+            --records "$GITHUB_WORKSPACE/records" \
+            --base-tree "$RUNNER_TEMP/base" --pr-tree "$RUNNER_TEMP/pr" \
+            --budget-secs 2700 --scratch "$RUNNER_TEMP/wtgate"

@@ -1,0 +1,141 @@
+# Main's own results are the baseline every PR is judged against: three
+# full runs of the suite on main's build, merged by `wtgate baseline` into
+# baseline.json, the envelope of what each test file did across the runs.
+# pr.yml downloads this run's baseline and tree by the PR's base commit.
+#
+# Each push is also checked against its parent's baseline: anything every
+# one of the three runs got worse at is a regression that got past the gate.
+# That fails this run and is filed as an issue, because per the project's
+# rule an escape is a CI bug to fix generally, not a one-off.
+name: main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+concurrency:
+  group: main-${{ github.sha }}
+
+jobs:
+  suite:
+    uses: ./.github/workflows/wine-suite.yml
+    with:
+      runs: "[1, 2, 3]"
+
+  build-macos:
+    uses: ./.github/workflows/build-macos.yml
+
+  baseline:
+    needs: suite
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - uses: actions/download-artifact@v4
+        with: { pattern: records-*, path: records }
+      - name: Merge runs into baseline.json
+        run: |
+          for r in 1 2 3; do
+            mkdir -p "runs/$r"
+            find records -path "records/records-r$r-s*/records/*.json" -exec cp {} "runs/$r/" \;
+            echo "run $r: $(ls runs/$r | wc -l) records"
+          done
+          cd ci/winetest-runner
+          cargo build -q --locked --release --bin wtgate
+          target/release/wtgate baseline "$GITHUB_WORKSPACE/baseline.json" \
+            "$GITHUB_WORKSPACE/runs/1" "$GITHUB_WORKSPACE/runs/2" "$GITHUB_WORKSPACE/runs/3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: baseline.json
+          retention-days: 90
+
+  # Separate from `baseline` so a red main still publishes a baseline: the
+  # PR that fixes or reverts the escape is judged against it.
+  escapes:
+    needs: baseline
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/download-artifact@v4
+        with: { pattern: records-*, path: records }
+      - name: Split runs and build wtgate
+        run: |
+          for r in 1 2 3; do
+            mkdir -p "runs/$r"
+            find records -path "records/records-r$r-s*/records/*.json" -exec cp {} "runs/$r/" \;
+          done
+          cd ci/winetest-runner && cargo build -q --locked --release --bin wtgate
+      - name: Find the parent commit's baseline
+        id: parent
+        run: |
+          before="${{ github.event.before }}"
+          id=
+          for r in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$before&per_page=20" --jq '.workflow_runs[].id'); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$r/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "baseline" and .conclusion == "success")] | length')
+            if [ "$n" -gt 0 ]; then id=$r; break; fi
+          done
+          if [ -z "$id" ]; then echo "::notice::no baseline for parent $before; skipping the escape check"; exit 0; fi
+          echo "run=$id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.parent.outputs.run != ''
+        with:
+          name: baseline
+          path: parent
+          run-id: ${{ steps.parent.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Check for regressions that got past the gate
+        if: steps.parent.outputs.run != ''
+        run: |
+          set +e
+          ci/winetest-runner/target/release/wtgate escapes --parent parent/baseline.json runs/1 runs/2 runs/3 > escapes.md
+          rc=$?
+          set -e
+          cat escapes.md
+          [ "$rc" = 0 ] && exit 0
+          body=$(printf '%s\n\nCommit %s (%s) made these test files worse in all three runs on main. The PR gate let it through, so this is a CI gap: find the failure class and fix it generally (see ci/ESCAPES.md), then fix or revert the commit.\n\n%s' \
+            "$(cat escapes.md)" "${{ github.sha }}" "$(git log -1 --format=%s 2>/dev/null || true)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          gh api "repos/$GITHUB_REPOSITORY/labels" -f name=ci-escape -f color=b60205 >/dev/null 2>&1 || true
+          gh api "repos/$GITHUB_REPOSITORY/issues" -f title="CI escape: regression reached main in ${GITHUB_SHA::8}" -f body="$body" -f 'labels[]=ci-escape' --jq .html_url
+          exit 1
+
+  # Changes to the gate itself run from the PR's own copy of pr.yml, so
+  # every one that merges is logged for audit.
+  audit-gate-changes:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Log gate changes
+        run: |
+          range="${{ github.event.before }}..${{ github.sha }}"
+          changed=$(git diff --name-only "$range" -- .github ci rust-toolchain.toml 2>/dev/null || git show --name-only --format= HEAD -- .github ci rust-toolchain.toml)
+          [ -n "$changed" ] || exit 0
+          num=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci-audit" --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name=ci-audit -f color=d93f0b >/dev/null 2>&1 || true
+            num=$(gh api "repos/$GITHUB_REPOSITORY/issues" -f title="CI gate change log" \
+              -f body="Every merged change to the CI gate (ci/, workflows, toolchain pin) is logged here." -f 'labels[]=ci-audit' --jq .number)
+          fi
+          body=$(printf '%s\n\n```\n%s\n```\n%s/%s/compare/%s' "$(git log --format='%h %s' "$range" 2>/dev/null | head -20)" "$changed" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$range")
+          gh api "repos/$GITHUB_REPOSITORY/issues/$num/comments" -f body="$body" >/dev/null
