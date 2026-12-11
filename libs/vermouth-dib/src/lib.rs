@@ -2,10 +2,10 @@
 //! `funcs_32`, `funcs_24`, `funcs_555`, `funcs_16` and `funcs_8`.
 //!
 //! dlls/win32u/dibdrv/primitives.c fills those tables with the functions
-//! below unless WINE_DIB_BACKEND=c. WINE_DIB_BACKEND=check runs both the
-//! Rust and the C primitive on every call and logs an `err:dib` line for
-//! each difference in pixels or results: run the gdi32, gdiplus and user32
-//! tests that way to compare the two beyond what the tests assert. Each `vermouth_dib_<name>` stands in for the C
+//! below unless WINE_DIB_BACKEND=c. VERMOUTH_CHECK=1 runs both the C and
+//! the Rust primitive on every call, keeps the Rust result, and logs an
+//! `err:vermouth` "dib mismatch" line for each difference in pixels or
+//! results, which compares the two beyond what the tests assert. Each `vermouth_dib_<name>` stands in for the C
 //! primitive `<name>` and takes the same arguments (dibdrv.h, via bindgen). This file
 //! is the FFI edge: it turns those pointers into [`prim::Dib`]s whose pixel
 //! memory is reached only through the bounds-checked [`surface::Surface`].

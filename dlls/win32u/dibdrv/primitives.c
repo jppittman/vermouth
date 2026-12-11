@@ -34,6 +34,7 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dib);
+WINE_DECLARE_DEBUG_CHANNEL(vermouth);
 
 /* Bayer matrices for dithering */
 
@@ -8466,11 +8467,12 @@ static const primitive_funcs vermouth_funcs_8 =
 #undef V
 
 /*
- * WINE_DIB_BACKEND=check runs every primitive of a ported format twice, Rust
- * first, then C on the restored memory, and logs an ERR wherever the pixels
- * or the return values differ. The C result is the one kept. This catches
- * differences that the conformance tests cannot see, such as drawing they
- * only check under todo_wine.
+ * VERMOUTH_CHECK=1 runs every primitive of a ported format twice, C first,
+ * then Rust on the restored memory, and reports any difference in pixels or
+ * return values as "err:vermouth:... dib mismatch: ...". The Rust result is
+ * the one kept, so the tests still judge Rust. This catches differences the
+ * conformance tests cannot see, such as drawing they only check under
+ * todo_wine.
  */
 
 struct check_pair
@@ -8498,37 +8500,37 @@ struct check_snapshot
 {
     BYTE *base;
     size_t size;
-    BYTE *before, *rust;
+    BYTE *before, *c;
 };
 
 static void check_begin( struct check_snapshot *s, void *bits, int stride, int height )
 {
     s->base = bits;
     s->size = 0;
-    s->before = s->rust = NULL;
+    s->before = s->c = NULL;
     if (!bits || height <= 0 || !stride) return;
     if (stride < 0) s->base += (ptrdiff_t)(height - 1) * stride;
     s->size = (size_t)abs( stride ) * height;
     s->before = malloc( s->size );
-    s->rust = malloc( s->size );
-    if (!s->before || !s->rust) s->size = 0;
+    s->c = malloc( s->size );
+    if (!s->before || !s->c) s->size = 0;
     else memcpy( s->before, s->base, s->size );
 }
 
-/* Called after the Rust run: keeps its result and restores the memory. */
+/* Called after the C run: keeps its result and restores the memory. */
 static void check_swap( struct check_snapshot *s )
 {
     if (!s->size) return;
-    memcpy( s->rust, s->base, s->size );
+    memcpy( s->c, s->base, s->size );
     memcpy( s->base, s->before, s->size );
 }
 
-/* Called after the C run: compares the two results. */
+/* Called after the Rust run: compares the two results. */
 static BOOL check_end( struct check_snapshot *s )
 {
-    BOOL same = !s->size || !memcmp( s->rust, s->base, s->size );
+    BOOL same = !s->size || !memcmp( s->c, s->base, s->size );
     free( s->before );
-    free( s->rust );
+    free( s->c );
     return same;
 }
 
@@ -8537,10 +8539,10 @@ static void check_report( const char *name, const dib_info *dib, BOOL same )
     if (same) return;
     if (InterlockedIncrement( &check_mismatches ) > 100) return;
     if (dib->bit_count <= 8 || dib->bit_count == 24)
-        ERR( "vermouth-dib mismatch: %s, %d bpp\n", name, dib->bit_count );
+        ERR_(vermouth)( "dib mismatch: %s, %d bpp\n", name, dib->bit_count );
     else
-        ERR( "vermouth-dib mismatch: %s, %d bpp, masks %08x %08x %08x\n", name, dib->bit_count,
-             (int)dib->red_mask, (int)dib->green_mask, (int)dib->blue_mask );
+        ERR_(vermouth)( "dib mismatch: %s, %d bpp, masks %08x %08x %08x\n", name, dib->bit_count,
+                        (int)dib->red_mask, (int)dib->green_mask, (int)dib->blue_mask );
 }
 
 #define CHECK_DIB(name, dib, args) \
@@ -8548,9 +8550,9 @@ static void check_report( const char *name, const dib_info *dib, BOOL same )
         const struct check_pair *p = check_pair_of( dib ); \
         struct check_snapshot s; \
         check_begin( &s, (dib)->bits.ptr, (dib)->stride, (dib)->height ); \
-        p->rust->name args; \
-        check_swap( &s ); \
         p->c.name args; \
+        check_swap( &s ); \
+        p->rust->name args; \
         check_report( #name, dib, check_end( &s ) ); \
     } while (0)
 
@@ -8560,20 +8562,20 @@ static void check_report( const char *name, const dib_info *dib, BOOL same )
         struct check_snapshot s; \
         type ret_rust, ret_c; \
         check_begin( &s, (dib)->bits.ptr, (dib)->stride, (dib)->height ); \
-        ret_rust = p->rust->name args; \
-        check_swap( &s ); \
         ret_c = p->c.name args; \
+        check_swap( &s ); \
+        ret_rust = p->rust->name args; \
         check_report( #name, dib, check_end( &s ) && ret_rust == ret_c ); \
-        return ret_c; \
+        return ret_rust; \
     } while (0)
 
 /* For the primitives that only read. */
 #define CHECK_PURE(type, name, dib, args) \
     do { \
         const struct check_pair *p = check_pair_of( dib ); \
-        type ret_rust = p->rust->name args, ret_c = p->c.name args; \
+        type ret_c = p->c.name args, ret_rust = p->rust->name args; \
         check_report( #name, dib, ret_rust == ret_c ); \
-        return ret_c; \
+        return ret_rust; \
     } while (0)
 
 static void check_solid_rects( const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor )
@@ -8657,10 +8659,10 @@ static void check_convert_to( dib_info *dst, const dib_info *src, const RECT *sr
         BOOL same; \
         check_begin( &a, bits->and, dib->stride, dib->height ); \
         check_begin( &x, bits->xor, dib->stride, dib->height ); \
-        p->rust->name args; \
+        p->c.name args; \
         check_swap( &a ); \
         check_swap( &x ); \
-        p->c.name args; \
+        p->rust->name args; \
         same = check_end( &a ); \
         check_report( #name, dib, check_end( &x ) && same ); \
     } while (0)
@@ -8725,8 +8727,8 @@ static const primitive_funcs check_funcs =
  *
  * Picks the primitives for 32, 24, 16 and 8 bpp (funcs_8888, funcs_32,
  * funcs_24, funcs_555, funcs_16 and funcs_8): Rust (vermouth-dib) by
- * default, the C ones above with WINE_DIB_BACKEND=c, or both compared with
- * WINE_DIB_BACKEND=check. Called once, before any drawing.
+ * default, or the C ones above with WINE_DIB_BACKEND=c. VERMOUTH_CHECK=1
+ * compares the two (see check_funcs). Called once, before any drawing.
  */
 void init_dib_primitives(void)
 {
@@ -8740,7 +8742,8 @@ void init_dib_primitives(void)
         { &funcs_16, &vermouth_funcs_16 },
         { &funcs_8, &vermouth_funcs_8 },
     };
-    const char *env = getenv( "WINE_DIB_BACKEND" );
+    const char *env = getenv( "WINE_DIB_BACKEND" ), *check = getenv( "VERMOUTH_CHECK" );
+    BOOL checking = check && *check && strcmp( check, "0" );
     unsigned int i;
 
     C_ASSERT( ARRAY_SIZE(ported) == ARRAY_SIZE(check_pairs) );
@@ -8751,7 +8754,7 @@ void init_dib_primitives(void)
     }
     for (i = 0; i < ARRAY_SIZE(ported); i++)
     {
-        if (env && !strcmp( env, "check" ))
+        if (checking)
         {
             check_pairs[i].table = ported[i].table;
             check_pairs[i].c = *ported[i].table;
@@ -8760,6 +8763,6 @@ void init_dib_primitives(void)
         }
         else *ported[i].table = *ported[i].rust;
     }
-    TRACE( "using the %s primitives\n", env && !strcmp( env, "check" ) ? "checked" : "vermouth" );
+    TRACE( "using the %s primitives\n", checking ? "checked" : "vermouth" );
 #endif
 }
