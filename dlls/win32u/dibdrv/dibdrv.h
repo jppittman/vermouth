@@ -218,7 +218,7 @@ extern primitive_funcs funcs_32;
 extern primitive_funcs funcs_24;
 extern primitive_funcs funcs_555;
 extern primitive_funcs funcs_16;
-extern const primitive_funcs funcs_8;
+extern primitive_funcs funcs_8;
 extern const primitive_funcs funcs_4;
 extern const primitive_funcs funcs_1;
 extern const primitive_funcs funcs_null;

@@ -20,11 +20,11 @@ pub struct Dib<'a> {
 }
 
 impl Dib<'_> {
-    fn row(&self, y: i32) -> i32 {
+    pub(crate) fn row(&self, y: i32) -> i32 {
         self.info.rect.top + y
     }
 
-    fn col(&self, x: i32) -> i32 {
+    pub(crate) fn col(&self, x: i32) -> i32 {
         self.info.rect.left + x
     }
 
@@ -80,7 +80,7 @@ pub fn is_8888(i: &dib_info) -> bool {
         && i.blue_mask == 0x0000ff
 }
 
-fn width(rc: &RECT) -> i32 {
+pub(crate) fn width(rc: &RECT) -> i32 {
     rc.right - rc.left
 }
 
@@ -227,7 +227,7 @@ pub fn copy_rect(dst: &Dib, rc: &RECT, src: &Dib, origin: &POINT, rop: u32, over
 
 /// Fills a pixel row from `src` pixels `x..x + out.len()` of row `y` as
 /// 0x00RRGGBB, for any source format.
-fn src_row_to_8888(src: &Dib, x: i32, y: i32, out: &mut [u32], scratch: &mut Vec<u8>) {
+pub(crate) fn src_row_to_8888(src: &Dib, x: i32, y: i32, out: &mut [u32], scratch: &mut Vec<u8>) {
     let i = src.info;
     let n = out.len() as i32;
     match i.bit_count {
@@ -268,24 +268,16 @@ fn src_row_to_8888(src: &Dib, x: i32, y: i32, out: &mut [u32], scratch: &mut Vec
             }
         }
         8 | 4 | 1 => {
-            let bpp = i.bit_count as usize;
-            let table: Vec<u32> = (0..1usize << bpp)
-                .map(|k| src.colors.get(k).map_or(0, rgbquad_to_8888))
-                .collect();
-            src.read_pixel_bytes(x, y, n, scratch);
-            let first_bit = (src.col(x) as usize * bpp) % 8;
-            for (k, p) in out.iter_mut().enumerate() {
-                let bit = first_bit + k * bpp;
-                let byte = scratch[bit / 8];
-                let idx = (byte >> (8 - bpp - bit % 8)) as usize & ((1 << bpp) - 1);
-                *p = table[idx];
+            src.read(x, y, out);
+            for p in out.iter_mut() {
+                *p = src.colors.get(*p as usize).map_or(0, rgbquad_to_8888);
             }
         }
         _ => out.fill(0),
     }
 }
 
-fn rgbquad_to_8888(q: &RGBQUAD) -> u32 {
+pub(crate) fn rgbquad_to_8888(q: &RGBQUAD) -> u32 {
     (q.rgbRed as u32) << 16 | (q.rgbGreen as u32) << 8 | q.rgbBlue as u32
 }
 
@@ -293,33 +285,48 @@ fn rgbquad_to_8888(q: &RGBQUAD) -> u32 {
 /// 16-, 24- or 32-bpp DIB, zero-padding each row to the DIB's width.
 pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT) {
     let w = width(src_rect);
-    let pad = (dst.info.width - w).max(0);
     let m = Masks::of(dst.info);
     let si = src.info;
     // Same layout: copy the pixels as they are, alpha and all.
     let raw = si.bit_count == dst.info.bit_count && Masks::of(si).masks == m.masks;
-    let mut row = vec![0u32; (w + pad).max(0) as usize];
+    let mut row = vec![0u32; w.max(0) as usize];
     let mut scratch = Vec::new();
     for (i, y) in (src_rect.top..src_rect.bottom).enumerate() {
-        let px = &mut row[..w as usize];
         if raw {
-            src.read(src_rect.left, y, px);
+            src.read(src_rect.left, y, &mut row);
         } else {
-            src_row_to_8888(src, src_rect.left, y, px, &mut scratch);
+            src_row_to_8888(src, src_rect.left, y, &mut row, &mut scratch);
             if !dst.is_8888() {
-                px.iter_mut().for_each(|p| *p = m.encode_rgb(*p));
+                row.iter_mut().for_each(|p| *p = m.encode_rgb(*p));
             }
         }
         dst.write(0, i as i32, &row);
+        pad_row(dst, i as i32, w);
+    }
+}
+
+/// Zeroes row `y` of `dst` from the end of its first `w` pixels to the end
+/// of the DWORD-aligned row, as the C convert_to_* functions do.
+pub(crate) fn pad_row(dst: &Dib, y: i32, w: i32) {
+    let bpp = dst.info.bit_count as i64;
+    let used = (w as i64 * bpp + 7) / 8;
+    let aligned = (dst.info.width as i64 * bpp + 31) / 32 * 4;
+    if aligned > used {
+        let start = (dst.col(0) as i64 * bpp) / 8 + used;
+        let zeros = vec![0u8; (aligned - used) as usize];
+        dst.surf.write_bytes(dst.row(y), start as isize, &zeros);
     }
 }
 
 pub fn mask_rect(dst: &Dib, rc: &RECT, src: &Dib, origin: &POINT, rop: u32) {
     let m = Masks::of(dst.info);
     let colors = [0, 1].map(|k| {
-        src.colors.get(k).map_or(0, |q| {
+        let q = src.colors.get(k).copied().unwrap_or_default();
+        if dst.info.bit_count <= 8 {
+            crate::palette::filter_dibindex(&q, || crate::palette::rgbquad_to_index(dst.colors, &q))
+        } else {
             m.encode(q.rgbRed as u32, q.rgbGreen as u32, q.rgbBlue as u32)
-        })
+        }
     });
     let w = width(rc);
     let mut bytes = Vec::new();
@@ -552,35 +559,58 @@ pub fn gradient_rect_dither(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) ->
             m.encode_rgb(Masks::RGB555.decode(p))
         }
     };
-    let w = width(rc);
-    let mut row = vec![0u32; w.max(0) as usize];
+    gradient_dithered(
+        dib,
+        rc,
+        v,
+        mode,
+        4,
+        |pos, len, x, y| px(gradient_rgb_555(v, pos, len, x, y)),
+        |x, y, det| px(gradient_triangle_555(v, x, y, det)),
+    )
+}
+
+/// A gradient fill whose dither pattern repeats every `period` pixels in x
+/// and y. `rect_px(pos, len, x, y)` gives a rectangle pixel and
+/// `tri_px(x, y, det)` a triangle one. Like the C code, rectangles compute
+/// one period of rows (or columns) and repeat it.
+pub(crate) fn gradient_dithered(
+    dib: &Dib,
+    rc: &RECT,
+    v: &[TRIVERTEX],
+    mode: u32,
+    period: i32,
+    rect_px: impl Fn(u32, u32, u32, u32) -> u32,
+    tri_px: impl Fn(i32, i32, i32) -> u32,
+) -> bool {
+    let w = width(rc).max(0) as usize;
     match mode {
         GRADIENT_FILL_RECT_H => {
             let len = (v[1].x - v[0].x) as u32;
-            // The C code computes four rows and copies them down; the
-            // dither repeats every four rows, so computing each is the same.
-            for y in rc.top..rc.bottom {
-                for (k, p) in row.iter_mut().enumerate() {
-                    let x = rc.left + k as i32;
-                    *p = px(gradient_rgb_555(
-                        v,
-                        (x - v[0].x) as u32,
-                        len,
-                        x as u32,
-                        y as u32,
-                    ));
+            let mut rows = Vec::new();
+            for (k, y) in (rc.top..rc.bottom).enumerate() {
+                if k < period as usize {
+                    let row: Vec<u32> = (0..w)
+                        .map(|i| {
+                            let x = rc.left + i as i32;
+                            rect_px((x - v[0].x) as u32, len, x as u32, y as u32)
+                        })
+                        .collect();
+                    rows.push(row);
                 }
-                dib.write(rc.left, y, &row);
+                dib.write(rc.left, y, &rows[k % period as usize]);
             }
         }
         GRADIENT_FILL_RECT_V => {
             let len = (v[1].y - v[0].y) as u32;
+            let mut row = vec![0u32; w];
             for y in rc.top..rc.bottom {
                 let pos = (y - v[0].y) as u32;
-                let values: [u32; 4] =
-                    std::array::from_fn(|x| px(gradient_rgb_555(v, pos, len, x as u32, y as u32)));
+                let values: Vec<u32> = (0..period as u32)
+                    .map(|x| rect_px(pos, len, x, y as u32))
+                    .collect();
                 for (k, p) in row.iter_mut().enumerate() {
-                    *p = values[((rc.left + k as i32) as u32 % 4) as usize];
+                    *p = values[((rc.left + k as i32) as u32 % period as u32) as usize];
                 }
                 dib.write(rc.left, y, &row);
             }
@@ -595,11 +625,8 @@ pub fn gradient_rect_dither(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) ->
                 if right <= left {
                     continue;
                 }
-                let seg = &mut row[..(right - left) as usize];
-                for (k, p) in seg.iter_mut().enumerate() {
-                    *p = px(gradient_triangle_555(v, left + k as i32, y, det));
-                }
-                dib.write(left, y, seg);
+                let seg: Vec<u32> = (left..right).map(|x| tri_px(x, y, det)).collect();
+                dib.write(left, y, &seg);
             }
         }
         _ => {}
@@ -782,6 +809,28 @@ fn intersect(a: &RECT, b: &RECT) -> RECT {
 }
 
 pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
+    let (sm, dm) = (Masks::of(src.info), Masks::of(dst.info));
+    halftone_with(
+        dst,
+        dc,
+        src,
+        sc,
+        |p| sm.decode(p),
+        |r, g, b| dm.encode(r, g, b),
+    )
+}
+
+/// HALFTONE StretchBlt: bilinear filtering of `src` into `dst`. `to_rgb`
+/// turns a source pixel into 0x00RRGGBB and `to_pixel` makes a destination
+/// pixel from red, green and blue.
+pub(crate) fn halftone_with(
+    dst: &Dib,
+    dc: &bitblt_coords,
+    src: &Dib,
+    sc: &bitblt_coords,
+    to_rgb: impl Fn(u32) -> u32,
+    to_pixel: impl Fn(u32, u32, u32) -> u32,
+) {
     let src_rect = intersect(&bounding_rect(sc.x, sc.y, sc.width, sc.height), &sc.visrect);
     let dst_rect = intersect(&bounding_rect(dc.x, dc.y, dc.width, dc.height), &dc.visrect);
     let (dst_w, dst_h) = (width(&dst_rect), dst_rect.bottom - dst_rect.top);
@@ -810,8 +859,7 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
     };
 
     let clampf = |v: f32, lo: i32, hi: i32| (hi as f32).min(v).max(lo as f32);
-    let (sm, dm) = (Masks::of(src.info), Masks::of(dst.info));
-    let chan = |p: u32, s: u32| ((sm.decode(p) >> s) & 0xff) as u8;
+    let chan = |p: u32, s: u32| ((to_rgb(p) >> s) & 0xff) as u8;
     let mut out = vec![0u32; dst_w.max(0) as usize];
     let mut fy = start_y as f32;
     for dy in 0..dst_h {
@@ -837,7 +885,7 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
                     ddy,
                 ) as u32
             };
-            *p = dm.encode(ch(16), ch(8), ch(0));
+            *p = to_pixel(ch(16), ch(8), ch(0));
             fx += inc_x;
         }
         // The C code offsets the destination rectangle to the origin.

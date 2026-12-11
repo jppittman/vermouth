@@ -1,8 +1,11 @@
-//! vermouth-dib: the DIB engine's direct-colour primitives in Rust: dibdrv's
-//! `funcs_8888`, `funcs_32`, `funcs_24`, `funcs_555` and `funcs_16`.
+//! vermouth-dib: the DIB engine's primitives in Rust: dibdrv's `funcs_8888`,
+//! `funcs_32`, `funcs_24`, `funcs_555`, `funcs_16` and `funcs_8`.
 //!
 //! dlls/win32u/dibdrv/primitives.c fills those tables with the functions
-//! below unless WINE_DIB_BACKEND=c. Each `vermouth_dib_<name>` stands in for the C
+//! below unless WINE_DIB_BACKEND=c. WINE_DIB_BACKEND=check runs both the
+//! Rust and the C primitive on every call and logs an `err:dib` line for
+//! each difference in pixels or results: run the gdi32, gdiplus and user32
+//! tests that way to compare the two beyond what the tests assert. Each `vermouth_dib_<name>` stands in for the C
 //! primitive `<name>` and takes the same arguments (dibdrv.h, via bindgen). This file
 //! is the FFI edge: it turns those pointers into [`prim::Dib`]s whose pixel
 //! memory is reached only through the bounds-checked [`surface::Surface`].
@@ -12,6 +15,7 @@
 //! The crate is linked into win32u.so through vermouth-font's static
 //! library, so the two share one copy of the Rust runtime.
 
+mod palette;
 mod pixel;
 mod prim;
 mod surface;
@@ -539,6 +543,139 @@ pub extern "C" fn vermouth_dib_pixel_to_colorref_555(_dib: *const dib_info, pixe
     pixel::swap_rb(pixel::Masks::RGB555.decode(pixel))
 }
 
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_blend_rects_8(
+    dst: *const dib_info,
+    num: c_int,
+    rc: *const RECT,
+    src: *const dib_info,
+    offset: *const POINT,
+    blend: BLENDFUNCTION,
+) {
+    guard((), || unsafe {
+        palette::blend_rects(&dib(dst), rects(rc, num), &dib(src), &*offset, &blend)
+    })
+}
+
+/// # Safety
+/// As for vermouth_dib_gradient_rect_8888.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_gradient_rect_8(
+    dib: *const dib_info,
+    rc: *const RECT,
+    v: *const TRIVERTEX,
+    mode: c_int,
+) -> BOOL {
+    guard(0, || unsafe {
+        let n = if mode as u32 == GRADIENT_FILL_TRIANGLE {
+            3
+        } else {
+            2
+        };
+        let v = slice::from_raw_parts(v, n);
+        palette::gradient_rect(&self::dib(dib), &*rc, v, mode as u32) as BOOL
+    })
+}
+
+/// # Safety
+/// As for vermouth_dib_draw_glyph_8888; palette text ignores `ranges`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_draw_glyph_8(
+    dst: *const dib_info,
+    rc: *const RECT,
+    glyph: *const dib_info,
+    origin: *const POINT,
+    text_pixel: u32,
+    _ranges: *const intensity_range,
+) {
+    guard((), || unsafe {
+        palette::draw_glyph(&dib(dst), &*rc, &dib(glyph), &*origin, text_pixel)
+    })
+}
+
+/// Palette DIBs get no subpixel text.
+#[unsafe(no_mangle)]
+pub extern "C" fn vermouth_dib_draw_subpixel_glyph_null(
+    _dst: *const dib_info,
+    _rc: *const RECT,
+    _glyph: *const dib_info,
+    _origin: *const POINT,
+    _text_pixel: u32,
+    _gamma_ramp: *const font_gamma_ramp,
+) {
+}
+
+/// # Safety
+/// `dib` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_colorref_to_pixel_colortable(
+    dib: *const dib_info,
+    color: u32,
+) -> u32 {
+    guard(0, || unsafe {
+        palette::colorref_to_pixel(&self::dib(dib), color)
+    })
+}
+
+/// # Safety
+/// `dib` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_pixel_to_colorref_colortable(
+    dib: *const dib_info,
+    pixel: u32,
+) -> u32 {
+    guard(0, || unsafe {
+        palette::pixel_to_colorref(&self::dib(dib), pixel)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_convert_to_8(
+    dst: *mut dib_info,
+    src: *const dib_info,
+    src_rect: *const RECT,
+    _dither: BOOL,
+) {
+    guard((), || unsafe {
+        palette::convert_to(&dib(dst), &dib(src), &*src_rect)
+    })
+}
+
+/// # Safety
+/// `bits` must hold two 8x8 masks laid out like `dib`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_create_dither_masks_8(
+    dib: *const dib_info,
+    rop2: c_int,
+    color: u32,
+    bits: *mut rop_mask_bits,
+) {
+    guard((), || unsafe {
+        let (dib, bits) = (&*dib, &*bits);
+        let and = Surface::new(bits.and.cast(), dib.stride, dib.height);
+        let xor = Surface::new(bits.xor.cast(), dib.stride, dib.height);
+        palette::create_dither_masks(&and, &xor, rop2 as u32, color)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_halftone_8(
+    dst: *const dib_info,
+    dst_coords: *const bitblt_coords,
+    src: *const dib_info,
+    src_coords: *const bitblt_coords,
+) {
+    guard((), || unsafe {
+        palette::halftone(&dib(dst), &*dst_coords, &dib(src), &*src_coords)
+    })
+}
+
 /// Exports `$name` as another name for `$target`: the primitives above read
 /// and write pixels at the DIB's own depth and decode colours through its
 /// masks, so one function serves several formats.
@@ -645,6 +782,30 @@ aliases! {
     vermouth_dib_halftone_16 = vermouth_dib_halftone_888(
         dst: *const dib_info, dst_coords: *const bitblt_coords, src: *const dib_info,
         src_coords: *const bitblt_coords);
+    vermouth_dib_solid_rects_8 = vermouth_dib_solid_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, and: u32, xor: u32);
+    vermouth_dib_solid_line_8 = vermouth_dib_solid_line_32(
+        dib: *const dib_info, start: *const POINT, params: *const line_params, and: u32, xor: u32);
+    vermouth_dib_pattern_rects_8 = vermouth_dib_pattern_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, origin: *const POINT,
+        brush: *const dib_info, bits: *const rop_mask_bits);
+    vermouth_dib_copy_rect_8 = vermouth_dib_copy_rect_32(
+        dst: *const dib_info, rc: *const RECT, src: *const dib_info, origin: *const POINT,
+        rop2: c_int, overlap: c_int);
+    vermouth_dib_mask_rect_8 = vermouth_dib_mask_rect_32(
+        dst: *const dib_info, rc: *const RECT, src: *const dib_info, origin: *const POINT,
+        rop2: c_int);
+    vermouth_dib_get_pixel_8 = vermouth_dib_get_pixel_32(
+        dib: *const dib_info, x: c_int, y: c_int) -> u32;
+    vermouth_dib_create_rop_masks_8 = vermouth_dib_create_rop_masks_32(
+        dib: *const dib_info, hatch: *const u8, fg: *const rop_mask, bg: *const rop_mask,
+        bits: *mut rop_mask_bits);
+    vermouth_dib_stretch_row_8 = vermouth_dib_stretch_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_shrink_row_8 = vermouth_dib_shrink_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
 }
 
 #[cfg(test)]
