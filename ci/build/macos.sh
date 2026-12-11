@@ -3,6 +3,10 @@
 # runner). Same rule as linux.sh: features CI relies on are explicit.
 set -Eeuo pipefail
 cd "$(dirname "$0")/../.."
+# Install the pinned toolchain once, up front. Otherwise each crate's cargo,
+# started in parallel by make, has rustup install it, and they race.
+rustup toolchain install
+cargo --version
 brew_prefix="$(brew --prefix)"
 export PATH="$brew_prefix/opt/ccache/libexec:$brew_prefix/opt/bison/bin:$brew_prefix/opt/flex/bin:$PATH"
 ./configure -q --enable-win64 --enable-archs=x86_64 --with-mingw \

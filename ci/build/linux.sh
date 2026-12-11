@@ -4,6 +4,10 @@
 # missing dependency is a configure error instead of a silently weaker build.
 set -Eeuo pipefail
 cd "$(dirname "$0")/../.."
+# Install the pinned toolchain once, up front. Otherwise each crate's cargo,
+# started in parallel by make, has rustup install it, and they race.
+rustup toolchain install
+cargo --version
 export CC="ccache gcc" x86_64_CC="ccache x86_64-w64-mingw32-gcc"
 ./configure -q --enable-win64 --enable-archs=x86_64 --with-mingw \
   --with-vermouth-font --with-freetype --with-fontconfig --with-x \
