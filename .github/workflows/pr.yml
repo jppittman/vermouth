@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends flex bison libclang-dev
+        run: ci/build/apt-deps.sh flex bison libclang-dev
       - name: Configure (for crates that bind to Wine headers)
         run: ./configure -q --enable-win64 --without-x --without-freetype --without-mingw --with-vermouth-font
       - run: ci/rust-lint.sh
