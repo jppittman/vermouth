@@ -1,0 +1,396 @@
+//! vermouth-dib: the DIB engine's 32-bpp BGRA primitives (dibdrv's
+//! `funcs_8888`) in Rust.
+//!
+//! dlls/win32u/dibdrv/primitives.c fills `funcs_8888` with the
+//! `vermouth_dib_*_8888` functions below unless WINE_DIB_BACKEND=c. They take
+//! the same arguments as the C primitives (dibdrv.h, via bindgen). This file
+//! is the FFI edge: it turns those pointers into [`prim::Dib`]s whose pixel
+//! memory is reached only through the bounds-checked [`surface::Surface`].
+//! A primitive that would step outside a bitmap panics, and the panic stops
+//! here, leaving the drawing undone, instead of corrupting memory.
+//!
+//! The crate is linked into win32u.so through vermouth-font's static
+//! library, so the two share one copy of the Rust runtime.
+
+mod pixel;
+mod prim;
+mod surface;
+mod sys;
+
+use std::ffi::c_int;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::slice;
+
+use crate::prim::{Dib, Pattern};
+use crate::surface::Surface;
+use crate::sys::*;
+
+unsafe extern "C" {
+    /// dlls/win32u/dib.c: the colour table a palette DIB without one uses.
+    fn get_default_color_table(bpp: c_int) -> *const RGBQUAD;
+}
+
+/// The colour table primitives use for `info` (get_dib_color_table()).
+///
+/// # Safety
+///
+/// `info.color_table`, when set, must hold `color_table_size` entries.
+unsafe fn color_table(info: &dib_info) -> &[RGBQUAD] {
+    if !info.color_table.is_null() {
+        return unsafe { slice::from_raw_parts(info.color_table, info.color_table_size as usize) };
+    }
+    if !(1..=8).contains(&info.bit_count) {
+        return &[];
+    }
+    let table = unsafe { get_default_color_table(info.bit_count) };
+    if table.is_null() {
+        return &[];
+    }
+    unsafe { slice::from_raw_parts(table, 1 << info.bit_count) }
+}
+
+/// A [`Dib`] over the memory `info` describes.
+///
+/// # Safety
+///
+/// `info` must be a valid dib_info whose bits span `height` rows of
+/// `stride` bytes from `bits.ptr`.
+unsafe fn dib<'a>(info: *const dib_info) -> Dib<'a> {
+    let info = unsafe { &*info };
+    Dib {
+        info,
+        surf: unsafe { Surface::new(info.bits.ptr.cast(), info.stride, info.height) },
+        colors: unsafe { color_table(info) },
+    }
+}
+
+/// Runs a primitive, stopping a panic here rather than unwinding into C.
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+unsafe fn rects<'a>(rc: *const RECT, num: c_int) -> &'a [RECT] {
+    if rc.is_null() || num <= 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(rc, num as usize) }
+    }
+}
+
+/// # Safety
+/// `dib` must be a valid 8888 dib_info and `rc` must hold `num` rectangles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_solid_rects_8888(
+    dib: *const dib_info,
+    num: c_int,
+    rc: *const RECT,
+    and: u32,
+    xor: u32,
+) {
+    guard((), || unsafe {
+        prim::solid_rects(&self::dib(dib), rects(rc, num), and, xor)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_solid_line_8888(
+    dib: *const dib_info,
+    start: *const POINT,
+    params: *const line_params,
+    and: u32,
+    xor: u32,
+) {
+    guard((), || unsafe {
+        prim::solid_line(&self::dib(dib), &*start, &*params, and, xor)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive; `bits` must point to
+/// the brush's AND (optional) and XOR masks, laid out like `brush`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_pattern_rects_8888(
+    dib: *const dib_info,
+    num: c_int,
+    rc: *const RECT,
+    origin: *const POINT,
+    brush: *const dib_info,
+    bits: *const rop_mask_bits,
+) {
+    guard((), || unsafe {
+        let (brush, bits) = (&*brush, &*bits);
+        let mask = |p: *mut std::ffi::c_void| Surface::new(p.cast(), brush.stride, brush.height);
+        let pat = Pattern {
+            width: brush.width,
+            height: brush.height,
+            and: (!bits.and.is_null()).then(|| mask(bits.and)),
+            xor: mask(bits.xor),
+        };
+        prim::pattern_rects(&self::dib(dib), rects(rc, num), &*origin, &pat)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_copy_rect_8888(
+    dst: *const dib_info,
+    rc: *const RECT,
+    src: *const dib_info,
+    origin: *const POINT,
+    rop2: c_int,
+    overlap: c_int,
+) {
+    guard((), || unsafe {
+        prim::copy_rect(
+            &dib(dst),
+            &*rc,
+            &dib(src),
+            &*origin,
+            rop2 as u32,
+            overlap as u32,
+        )
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_blend_rects_8888(
+    dst: *const dib_info,
+    num: c_int,
+    rc: *const RECT,
+    src: *const dib_info,
+    offset: *const POINT,
+    blend: BLENDFUNCTION,
+) {
+    guard((), || unsafe {
+        prim::blend_rects(&dib(dst), rects(rc, num), &dib(src), &*offset, &blend)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid; `v` must hold 3 vertices for
+/// GRADIENT_FILL_TRIANGLE and 2 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_gradient_rect_8888(
+    dib: *const dib_info,
+    rc: *const RECT,
+    v: *const TRIVERTEX,
+    mode: c_int,
+) -> BOOL {
+    guard(0, || unsafe {
+        let n = if mode as u32 == GRADIENT_FILL_TRIANGLE {
+            3
+        } else {
+            2
+        };
+        prim::gradient_rect(
+            &self::dib(dib),
+            &*rc,
+            slice::from_raw_parts(v, n),
+            mode as u32,
+        ) as BOOL
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive; `src` is 1 bpp.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_mask_rect_8888(
+    dst: *const dib_info,
+    rc: *const RECT,
+    src: *const dib_info,
+    origin: *const POINT,
+    rop2: c_int,
+) {
+    guard((), || unsafe {
+        prim::mask_rect(&dib(dst), &*rc, &dib(src), &*origin, rop2 as u32)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid; `ranges` must hold 17 entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_draw_glyph_8888(
+    dst: *const dib_info,
+    rc: *const RECT,
+    glyph: *const dib_info,
+    origin: *const POINT,
+    text_pixel: u32,
+    ranges: *const intensity_range,
+) {
+    guard((), || unsafe {
+        let ranges = &*ranges.cast::<[intensity_range; 17]>();
+        prim::draw_glyph(&dib(dst), &*rc, &dib(glyph), &*origin, text_pixel, ranges)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid; `gamma_ramp` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_draw_subpixel_glyph_8888(
+    dst: *const dib_info,
+    rc: *const RECT,
+    glyph: *const dib_info,
+    origin: *const POINT,
+    text_pixel: u32,
+    gamma_ramp: *const font_gamma_ramp,
+) {
+    guard((), || unsafe {
+        let ramp = gamma_ramp.as_ref();
+        prim::draw_subpixel_glyph(&dib(dst), &*rc, &dib(glyph), &*origin, text_pixel, ramp)
+    })
+}
+
+/// # Safety
+/// `dib` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_get_pixel_8888(
+    dib: *const dib_info,
+    x: c_int,
+    y: c_int,
+) -> u32 {
+    guard(0, || unsafe { self::dib(dib).get32(x, y) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vermouth_dib_colorref_to_pixel_8888(_dib: *const dib_info, color: u32) -> u32 {
+    pixel::swap_rb(color)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vermouth_dib_pixel_to_colorref_8888(_dib: *const dib_info, pixel: u32) -> u32 {
+    pixel::swap_rb(pixel)
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_convert_to_8888(
+    dst: *mut dib_info,
+    src: *const dib_info,
+    src_rect: *const RECT,
+    _dither: BOOL,
+) {
+    guard((), || unsafe {
+        prim::convert_to(&dib(dst), &dib(src), &*src_rect)
+    })
+}
+
+/// # Safety
+/// `hatch` must hold 8 bytes and `bits` two 8x8 masks laid out like `dib`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_create_rop_masks_8888(
+    dib: *const dib_info,
+    hatch: *const u8,
+    fg: *const rop_mask,
+    bg: *const rop_mask,
+    bits: *mut rop_mask_bits,
+) {
+    guard((), || unsafe {
+        let (dib, bits) = (&*dib, &*bits);
+        let and = Surface::new(bits.and.cast(), dib.stride, dib.height);
+        let xor = Surface::new(bits.xor.cast(), dib.stride, dib.height);
+        prim::create_rop_masks(&and, &xor, &*hatch.cast::<[u8; 8]>(), &*fg, &*bg)
+    })
+}
+
+/// 8888 DIBs need no dithering.
+#[unsafe(no_mangle)]
+pub extern "C" fn vermouth_dib_create_dither_masks_8888(
+    _dib: *const dib_info,
+    _rop2: c_int,
+    _color: u32,
+    _bits: *mut rop_mask_bits,
+) {
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_stretch_row_8888(
+    dst: *const dib_info,
+    dst_start: *const POINT,
+    src: *const dib_info,
+    src_start: *const POINT,
+    params: *const stretch_params,
+    mode: c_int,
+    keep_dst: BOOL,
+) {
+    guard((), || unsafe {
+        prim::stretch_row(
+            &dib(dst),
+            &*dst_start,
+            &dib(src),
+            &*src_start,
+            &*params,
+            mode,
+            keep_dst != 0,
+        )
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_shrink_row_8888(
+    dst: *const dib_info,
+    dst_start: *const POINT,
+    src: *const dib_info,
+    src_start: *const POINT,
+    params: *const stretch_params,
+    mode: c_int,
+    keep_dst: BOOL,
+) {
+    guard((), || unsafe {
+        prim::shrink_row(
+            &dib(dst),
+            &*dst_start,
+            &dib(src),
+            &*src_start,
+            &*params,
+            mode,
+            keep_dst != 0,
+        )
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_halftone_8888(
+    dst: *const dib_info,
+    dst_coords: *const bitblt_coords,
+    src: *const dib_info,
+    src_coords: *const bitblt_coords,
+) {
+    guard((), || unsafe {
+        prim::halftone(&dib(dst), &*dst_coords, &dib(src), &*src_coords)
+    })
+}
+
+#[cfg(test)]
+mod test_stubs {
+    use super::RGBQUAD;
+
+    /// Stands in for win32u's default palettes in unit tests: grey ramps.
+    #[unsafe(no_mangle)]
+    extern "C" fn get_default_color_table(bpp: i32) -> *const RGBQUAD {
+        static TABLE: std::sync::OnceLock<Vec<RGBQUAD>> = std::sync::OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            (0..256)
+                .map(|i| RGBQUAD {
+                    rgbBlue: i as u8,
+                    rgbGreen: i as u8,
+                    rgbRed: i as u8,
+                    rgbReserved: 0,
+                })
+                .collect()
+        });
+        let _ = bpp;
+        t.as_ptr()
+    }
+}

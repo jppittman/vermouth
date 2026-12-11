@@ -3,6 +3,11 @@
 //! A port of dlls/win32u/freetype.c that keeps win32u's `font_backend_funcs`
 //! interface and replaces FreeType with fontations (skrifa) for parsing and
 //! hinting and zeno for rasterizing. `init_vermouth_font` is the entry point.
+//!
+//! This crate is win32u's one Rust static library, so it also carries
+//! vermouth-dib (the DIB engine's 32-bpp primitives).
+
+extern crate vermouth_dib;
 
 pub mod consts;
 pub mod sys;

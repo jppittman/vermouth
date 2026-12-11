@@ -1,0 +1,14 @@
+[package]
+name = "vermouth-dib"
+version = "0.1.0"
+edition = "2024"
+description = "Wine win32u DIB engine primitives in Rust (32-bpp BGRA), replacing dibdrv's funcs_8888"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+name = "vermouth_dib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+bindgen = "0.73"

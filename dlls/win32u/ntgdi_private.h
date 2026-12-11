@@ -195,6 +195,9 @@ extern void DC_UpdateXforms( DC * dc );
 /* dib.c */
 extern BOOL fill_color_table_from_pal_colors( BITMAPINFO *info, HDC hdc );
 extern const RGBQUAD *get_default_color_table( int bpp );
+
+/* dibdrv/primitives.c */
+extern void init_dib_primitives(void);
 extern void fill_default_color_table( BITMAPINFO *info );
 extern void get_ddb_bitmapinfo( BITMAPOBJ *bmp, BITMAPINFO *info );
 extern BITMAPINFO *copy_packed_dib( const BITMAPINFO *src_info, UINT usage );

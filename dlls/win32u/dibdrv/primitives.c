@@ -22,7 +22,11 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "ntgdi_private.h"
 #include "dibdrv.h"
@@ -8036,7 +8040,10 @@ static void halftone_null( const dib_info *dst_dib, const struct bitblt_coords *
                            const dib_info *src_dib, const struct bitblt_coords *src )
 {}
 
-const primitive_funcs funcs_8888 =
+/* Not const: init_dib_primitives() may switch it to the Rust implementation.
+ * The DIB code tells formats apart by this table's address, so the table
+ * itself stays in place and only its entries change. */
+primitive_funcs funcs_8888 =
 {
     solid_rects_32,
     solid_line_32,
@@ -8233,3 +8240,67 @@ const primitive_funcs funcs_null =
     shrink_row_null,
     halftone_null
 };
+
+#ifdef HAVE_VERMOUTH_FONT
+
+/* libs/vermouth-dib, linked through libs/vermouth-font */
+#define VERMOUTH_PRIM(name) extern typeof(*((primitive_funcs *)0)->name) vermouth_dib_##name##_8888;
+VERMOUTH_PRIM(solid_rects)
+VERMOUTH_PRIM(solid_line)
+VERMOUTH_PRIM(pattern_rects)
+VERMOUTH_PRIM(copy_rect)
+VERMOUTH_PRIM(blend_rects)
+VERMOUTH_PRIM(gradient_rect)
+VERMOUTH_PRIM(mask_rect)
+VERMOUTH_PRIM(draw_glyph)
+VERMOUTH_PRIM(draw_subpixel_glyph)
+VERMOUTH_PRIM(get_pixel)
+VERMOUTH_PRIM(colorref_to_pixel)
+VERMOUTH_PRIM(pixel_to_colorref)
+VERMOUTH_PRIM(convert_to)
+VERMOUTH_PRIM(create_rop_masks)
+VERMOUTH_PRIM(create_dither_masks)
+VERMOUTH_PRIM(stretch_row)
+VERMOUTH_PRIM(shrink_row)
+VERMOUTH_PRIM(halftone)
+#undef VERMOUTH_PRIM
+
+static const primitive_funcs vermouth_funcs_8888 =
+{
+    vermouth_dib_solid_rects_8888,
+    vermouth_dib_solid_line_8888,
+    vermouth_dib_pattern_rects_8888,
+    vermouth_dib_copy_rect_8888,
+    vermouth_dib_blend_rects_8888,
+    vermouth_dib_gradient_rect_8888,
+    vermouth_dib_mask_rect_8888,
+    vermouth_dib_draw_glyph_8888,
+    vermouth_dib_draw_subpixel_glyph_8888,
+    vermouth_dib_get_pixel_8888,
+    vermouth_dib_colorref_to_pixel_8888,
+    vermouth_dib_pixel_to_colorref_8888,
+    vermouth_dib_convert_to_8888,
+    vermouth_dib_create_rop_masks_8888,
+    vermouth_dib_create_dither_masks_8888,
+    vermouth_dib_stretch_row_8888,
+    vermouth_dib_shrink_row_8888,
+    vermouth_dib_halftone_8888
+};
+
+#endif
+
+/***********************************************************************
+ *           init_dib_primitives
+ *
+ * Picks the 32-bpp BGRA primitives: Rust (vermouth-dib) by default, the C
+ * ones above with WINE_DIB_BACKEND=c. Called once, before any drawing.
+ */
+void init_dib_primitives(void)
+{
+#ifdef HAVE_VERMOUTH_FONT
+    const char *env = getenv( "WINE_DIB_BACKEND" );
+
+    if (!env || strcmp( env, "c" )) funcs_8888 = vermouth_funcs_8888;
+    TRACE( "using the %s 8888 primitives\n", env && !strcmp( env, "c" ) ? "C" : "vermouth" );
+#endif
+}
