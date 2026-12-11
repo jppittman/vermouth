@@ -24,6 +24,7 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -80,7 +81,7 @@ static void gnutls_log( int level, const char *msg )
     TRACE( "<%d> %s", level, msg );
 }
 
-static NTSTATUS process_attach( void *args )
+static NTSTATUS c_process_attach( void *args )
 {
     const char *env_str;
     int ret;
@@ -157,7 +158,7 @@ fail:
     return STATUS_DLL_INIT_FAILED;
 }
 
-static NTSTATUS process_detach( void *args )
+static NTSTATUS c_process_detach( void *args )
 {
     if (libgnutls_handle)
     {
@@ -186,7 +187,7 @@ static struct cert_store_data *get_store_data( cert_store_data_t data )
     return (struct cert_store_data *)(ULONG_PTR)data;
 }
 
-static NTSTATUS import_store_key( void *args )
+static NTSTATUS c_import_store_key( void *args )
 {
     struct import_store_key_params *params = args;
     struct cert_store_data *data = get_store_data( params->data );
@@ -285,7 +286,7 @@ static char *password_to_ascii( const WCHAR *str )
     return ret;
 }
 
-static NTSTATUS open_cert_store( void *args )
+static NTSTATUS c_open_cert_store( void *args )
 {
     struct open_cert_store_params *params = args;
     gnutls_pkcs12_t p12;
@@ -338,7 +339,7 @@ error:
     return STATUS_INVALID_PARAMETER;
 }
 
-static NTSTATUS import_store_cert( void *args )
+static NTSTATUS c_import_store_cert( void *args )
 {
     struct import_store_cert_params *params = args;
     struct cert_store_data *data = get_store_data( params->data );
@@ -361,7 +362,7 @@ static NTSTATUS import_store_cert( void *args )
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS close_cert_store( void *args )
+static NTSTATUS c_close_cert_store( void *args )
 {
     struct close_cert_store_params *params = args;
     struct cert_store_data *data = get_store_data( params->data );
@@ -376,12 +377,12 @@ static NTSTATUS close_cert_store( void *args )
 
 #else /* SONAME_LIBGNUTLS */
 
-static NTSTATUS process_attach( void *args ) { return STATUS_SUCCESS; }
-static NTSTATUS process_detach( void *args ) { return STATUS_SUCCESS; }
-static NTSTATUS open_cert_store( void *args ) { return STATUS_DLL_NOT_FOUND; }
-static NTSTATUS import_store_key( void *args ) { return STATUS_DLL_NOT_FOUND; }
-static NTSTATUS import_store_cert( void *args ) { return STATUS_DLL_NOT_FOUND; }
-static NTSTATUS close_cert_store( void *args ) { return STATUS_DLL_NOT_FOUND; }
+static NTSTATUS c_process_attach( void *args ) { return STATUS_SUCCESS; }
+static NTSTATUS c_process_detach( void *args ) { return STATUS_SUCCESS; }
+static NTSTATUS c_open_cert_store( void *args ) { return STATUS_DLL_NOT_FOUND; }
+static NTSTATUS c_import_store_key( void *args ) { return STATUS_DLL_NOT_FOUND; }
+static NTSTATUS c_import_store_cert( void *args ) { return STATUS_DLL_NOT_FOUND; }
+static NTSTATUS c_close_cert_store( void *args ) { return STATUS_DLL_NOT_FOUND; }
 
 #endif /* SONAME_LIBGNUTLS */
 
@@ -682,7 +683,7 @@ static void load_root_certs(void)
         import_certs_from_path( CRYPT_knownLocations[i], TRUE );
 }
 
-static NTSTATUS enum_root_certs( void *args )
+static NTSTATUS c_enum_root_certs( void *args )
 {
     struct enum_root_certs_params *params = args;
     static BOOL loaded;
@@ -703,6 +704,70 @@ static NTSTATUS enum_root_certs( void *args )
     }
     return STATUS_SUCCESS;
 }
+
+static const unixlib_entry_t c_funcs[] =
+{
+    c_process_attach,
+    c_process_detach,
+    c_open_cert_store,
+    c_import_store_key,
+    c_import_store_cert,
+    c_close_cert_store,
+    c_enum_root_certs,
+};
+C_ASSERT( ARRAYSIZE(c_funcs) == unix_funcs_count );
+
+/* The backends. vermouth-crypt32 (libs/vermouth-crypt32, Rust) is the default.
+ * The C code above (GnuTLS for PFX import, its own root certificate loader)
+ * stays available for A/B testing: WINE_CRYPT32_BACKEND=c selects it, and it
+ * is the fallback when Rust support wasn't built. A process uses a single
+ * backend for its lifetime, so store handles are never shared between them. */
+
+#ifdef HAVE_VERMOUTH_CRYPT32
+#define VERMOUTH_FUNC(name) extern NTSTATUS vermouth_crypt32_##name( void *args );
+VERMOUTH_FUNC(process_attach)
+VERMOUTH_FUNC(process_detach)
+VERMOUTH_FUNC(open_cert_store)
+VERMOUTH_FUNC(import_store_key)
+VERMOUTH_FUNC(import_store_cert)
+VERMOUTH_FUNC(close_cert_store)
+VERMOUTH_FUNC(enum_root_certs)
+#undef VERMOUTH_FUNC
+
+static const unixlib_entry_t vermouth_funcs[] =
+{
+    vermouth_crypt32_process_attach,
+    vermouth_crypt32_process_detach,
+    vermouth_crypt32_open_cert_store,
+    vermouth_crypt32_import_store_key,
+    vermouth_crypt32_import_store_cert,
+    vermouth_crypt32_close_cert_store,
+    vermouth_crypt32_enum_root_certs,
+};
+C_ASSERT( ARRAYSIZE(vermouth_funcs) == unix_funcs_count );
+#endif
+
+static const unixlib_entry_t *backend = c_funcs;
+
+static NTSTATUS process_attach( void *args )
+{
+#ifdef HAVE_VERMOUTH_CRYPT32
+    const char *env = getenv( "WINE_CRYPT32_BACKEND" );
+
+    if (!env || strcmp( env, "c" )) backend = vermouth_funcs;
+    TRACE( "using the %s backend\n", backend == vermouth_funcs ? "vermouth" : "C" );
+#endif
+    return backend[unix_process_attach]( args );
+}
+
+#define DISPATCH(name) static NTSTATUS name( void *args ) { return backend[unix_##name]( args ); }
+DISPATCH(process_detach)
+DISPATCH(open_cert_store)
+DISPATCH(import_store_key)
+DISPATCH(import_store_cert)
+DISPATCH(close_cert_store)
+DISPATCH(enum_root_certs)
+#undef DISPATCH
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
