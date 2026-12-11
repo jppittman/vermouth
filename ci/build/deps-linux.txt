@@ -30,6 +30,7 @@ libxrender-dev
 libxxf86vm-dev
 mesa-vulkan-drivers
 pulseaudio
+x11-utils
 xfonts-base
 xinit
 xserver-xorg

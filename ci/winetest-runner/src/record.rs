@@ -5,7 +5,7 @@
 //! crashing. A [`Record`] keeps the state, the counts and the set of failing
 //! check sites (`font.c:1234`), so the gate can compare runs site by site.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -29,13 +29,16 @@ pub enum State {
 pub struct Record {
     pub trial: String,
     pub state: State,
+    /// From the summary line; 0 when there is none.
     pub executed: u32,
     pub todo: u32,
     pub skipped: u32,
-    /// `file:line` of every check that failed (including todo_wine checks
-    /// that unexpectedly passed), deduplicated.
-    pub fail_sites: BTreeSet<String>,
-    /// `file:line` of every `skip()`, deduplicated.
+    pub failures: u32,
+    /// `file:line` of every failing check (including todo_wine checks that
+    /// unexpectedly passed, and child processes that failed or crashed),
+    /// with how many times it failed.
+    pub fail_sites: BTreeMap<String, u32>,
+    /// `file:line` of every `skip()`.
     pub skip_sites: BTreeSet<String>,
     pub duration_ms: u64,
 }
@@ -54,49 +57,70 @@ impl Record {
                 Some(_) => State::Fail,
             },
         };
-        let (executed, todo, skipped) =
-            summary.map_or((0, 0, 0), |s| (s.executed, s.todo, s.skipped));
+        let s = summary.unwrap_or_default();
+        let mut fail_sites = BTreeMap::new();
+        let mut skip_sites = BTreeSet::new();
+        for line in output.lines() {
+            match classify(line) {
+                Some((site, Kind::Fail)) => *fail_sites.entry(site).or_insert(0) += 1,
+                Some((site, Kind::Skip)) => {
+                    skip_sites.insert(site);
+                }
+                None => {}
+            }
+        }
         Record {
             trial,
             state,
-            executed,
-            todo,
-            skipped,
-            fail_sites: sites(
-                output,
-                &[": Test failed: ", ": Test succeeded inside todo block: "],
-            ),
-            skip_sites: sites(output, &[": Tests skipped: "]),
+            executed: s.executed,
+            todo: s.todo,
+            skipped: s.skipped,
+            failures: s.failures,
+            fail_sites,
+            skip_sites,
             duration_ms: duration.as_millis() as u64,
         }
     }
 }
 
-/// `file:line` for every line containing one of `markers`, in the form
-/// `wine/test.h` prints: `[pid:]file.c:123: Test failed: ...`.
-pub fn sites(output: &str, markers: &[&str]) -> BTreeSet<String> {
-    output
-        .lines()
-        .filter_map(|l| {
-            let at = markers.iter().filter_map(|m| l.find(m)).min()?;
-            site(&l[..at])
-        })
-        .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Fail,
+    Skip,
 }
 
-fn site(prefix: &str) -> Option<String> {
-    let prefix = prefix.trim();
-    let (rest, line) = prefix.rsplit_once(':')?;
-    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+/// Reads one line as `wine/test.h` prints a located message,
+/// `file.c:123: <message>` (`winetest_print_location`), and says whether
+/// it reports a failure or a skip. Context pushed with
+/// `winetest_push_context` comes after the message type, so it does not
+/// disturb the location.
+pub fn classify(line: &str) -> Option<(String, Kind)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let (file, rest) = line.split_once(':')?;
+    let is_source = [".c", ".h", ".cpp"].iter().any(|ext| file.ends_with(ext))
+        && !file.is_empty()
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
+    if !is_source {
         return None;
     }
-    let file = rest
-        .rsplit(|c: char| c == ':' || c.is_whitespace())
-        .next()?;
-    let is_source = [".c", ".h", ".cpp", ".idl"]
-        .iter()
-        .any(|ext| file.ends_with(ext));
-    is_source.then(|| format!("{file}:{line}"))
+    let (num, msg) = rest.split_once(": ")?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let kind = if msg.starts_with("Test failed: ")
+        || msg.starts_with("Test succeeded inside todo block: ")
+        || (msg.starts_with("unhandled exception ") && msg.contains(" in child process "))
+        || msg.trim_end().ends_with(" failures in child process")
+    {
+        Kind::Fail
+    } else if msg.starts_with("Tests skipped: ") {
+        Kind::Skip
+    } else {
+        return None;
+    };
+    Some((format!("{file}:{num}"), kind))
 }
 
 #[cfg(test)]
@@ -104,7 +128,10 @@ mod tests {
     use super::*;
 
     const OUT: &str = "font.c:10: Test failed: got 1\n\
-        0124:font.c:20: Test succeeded inside todo block: ok\n\
+        font.c:20: Test succeeded inside todo block: ctx: ok\n\
+        font.c:50: unhandled exception c0000005 in child process 0abc\n\
+        font.c:60: 2 failures in child process\n\
+        font.c:70: Test succeeded inside flaky todo block: fine\n\
         font.c:10: Test failed: got 2\n\
         font.c:30: Tests skipped: no Arial\n\
         font.c:40: a trace that says: Test failed: but is not one\n\
@@ -121,9 +148,18 @@ mod tests {
         );
         assert_eq!(r.state, State::Fail);
         assert_eq!(
-            r.fail_sites.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["font.c:10", "font.c:20"]
+            r.fail_sites
+                .iter()
+                .map(|(s, n)| (s.as_str(), *n))
+                .collect::<Vec<_>>(),
+            [
+                ("font.c:10", 2),
+                ("font.c:20", 1),
+                ("font.c:50", 1),
+                ("font.c:60", 1)
+            ]
         );
+        assert_eq!(r.failures, 3);
         assert_eq!(r.skip_sites.len(), 1);
         assert_eq!((r.executed, r.todo, r.skipped), (9, 1, 1));
     }

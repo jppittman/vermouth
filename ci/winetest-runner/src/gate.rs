@@ -2,11 +2,12 @@
 //! main's build does not?
 //!
 //! The baseline is not a file in the tree. It is main's own results for the
-//! PR's base commit: [`Baseline`] merges several full runs of main's build,
-//! so a trial's known states and failing sites are the union of what those
-//! runs saw. A PR run is compared with it trial by trial and site by site;
-//! anything worse is a *candidate*. Candidates are re-run on both builds,
-//! side by side, and rejected only when the PR build shows the problem and
+//! PR's base commit: [`Baseline`] merges several full runs of main's build
+//! into the envelope of what each test file did there: its states, failing
+//! sites and how often each failed, failure, executed and todo counts, and
+//! skips. A run outside that envelope raises [`Signal`]s, and a PR run with
+//! any signal is a *candidate*. Candidates are re-run on both builds side
+//! by side, and rejected only when the PR build shows the same signal and
 //! main's build does not ([`decide`]). Nothing in here knows any test by
 //! name: every rule applies to every trial alike.
 
@@ -24,18 +25,56 @@ use crate::discover::{self, TestUnit};
 use crate::record::{Record, State};
 use crate::run;
 
-/// What main's runs saw for one trial.
+/// What main's runs saw for one trial: the envelope a PR must stay inside.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
     pub runs: u32,
-    pub states: BTreeSet<State>,
-    pub fail_sites: BTreeSet<String>,
+    /// How many runs ended in each state.
+    pub states: BTreeMap<State, u32>,
+    /// Per failing site: in how many runs it failed, and the most times it
+    /// failed in one run.
+    pub fail_sites: BTreeMap<String, SiteSeen>,
+    pub skip_sites: BTreeSet<String>,
+    pub max_failures: u32,
+    pub max_todo: u32,
+    /// Fewest checks executed by a run that finished (pass or fail).
+    pub min_executed: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteSeen {
+    pub runs: u32,
+    pub max_hits: u32,
 }
 
 impl Seen {
-    pub fn worst(&self) -> State {
-        self.states.iter().max().copied().unwrap_or(State::Pass)
+    pub fn add(&mut self, r: &Record) {
+        self.runs += 1;
+        *self.states.entry(r.state).or_insert(0) += 1;
+        for (site, &hits) in &r.fail_sites {
+            let s = self.fail_sites.entry(site.clone()).or_default();
+            s.runs += 1;
+            s.max_hits = s.max_hits.max(hits);
+        }
+        self.skip_sites.extend(r.skip_sites.iter().cloned());
+        self.max_failures = self.max_failures.max(r.failures);
+        self.max_todo = self.max_todo.max(r.todo);
+        if finished(r.state) {
+            self.min_executed = Some(self.min_executed.map_or(r.executed, |m| m.min(r.executed)));
+        }
     }
+
+    pub fn best(&self) -> State {
+        self.states.keys().min().copied().unwrap_or(State::Pass)
+    }
+
+    pub fn worst(&self) -> State {
+        self.states.keys().max().copied().unwrap_or(State::Pass)
+    }
+}
+
+fn finished(s: State) -> bool {
+    matches!(s, State::Pass | State::Fail)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,16 +93,94 @@ impl Baseline {
             if records.is_empty() {
                 return Err(format!("{}: no records", dir.display()));
             }
-            b.runs += 1;
-            for r in records.into_values() {
-                let seen = b.trials.entry(r.trial.clone()).or_default();
-                seen.runs += 1;
-                seen.states.insert(r.state);
-                seen.fail_sites.extend(r.fail_sites);
-            }
+            b.add_run(records.values());
         }
         Ok(b)
     }
+
+    pub fn add_run<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>) {
+        self.runs += 1;
+        for r in records {
+            self.trials.entry(r.trial.clone()).or_default().add(r);
+        }
+    }
+}
+
+/// One way a run fell outside main's envelope for its trial.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Signal {
+    /// Ended worse than any main run, or crashed or timed out where some
+    /// main run did not. (A crash or timeout hides everything after it, so
+    /// one bad main run must not excuse it.)
+    State(State),
+    /// A check failed that never failed on main (`new:` prefix: on a line
+    /// the PR wrote).
+    NewSite(String),
+    /// A check failed more times in one run than on main: a table-driven
+    /// test broke more rows at the same line.
+    MoreHits(String),
+    /// More failures in total than main ever had.
+    MoreFailures,
+    /// Finished having executed fewer checks than main ever did: a test
+    /// that now bails out early, e.g. `win_skip` on a missing export.
+    FewerExecuted,
+    /// A `skip()` main never reached.
+    NewSkip(String),
+    /// More `todo_wine` checks than main ever had.
+    MoreTodo,
+}
+
+impl std::fmt::Display for Signal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Signal::State(s) => write!(f, "{}", format!("{s:?}").to_lowercase()),
+            Signal::NewSite(s) => write!(f, "new failure {s}"),
+            Signal::MoreHits(s) => write!(f, "more failures at {s}"),
+            Signal::MoreFailures => write!(f, "more failures"),
+            Signal::FewerExecuted => write!(f, "fewer checks executed"),
+            Signal::NewSkip(s) => write!(f, "new skip {s}"),
+            Signal::MoreTodo => write!(f, "more todo"),
+        }
+    }
+}
+
+/// Every way `r` falls outside `seen` (`None`: main has no such trial).
+/// `map` translates `r`'s sites to main's line numbers.
+pub fn signals(r: &Record, seen: Option<&Seen>, map: &dyn Fn(&str) -> String) -> BTreeSet<Signal> {
+    let mut out = BTreeSet::new();
+    let Some(seen) = seen else {
+        if r.state != State::Pass {
+            out.insert(Signal::State(r.state));
+        }
+        return out;
+    };
+    if r.state > seen.worst() || (!finished(r.state) && r.state > seen.best()) {
+        out.insert(Signal::State(r.state));
+    }
+    for (site, &hits) in &r.fail_sites {
+        let site = map(site);
+        match seen.fail_sites.get(&site) {
+            None => out.insert(Signal::NewSite(site)),
+            Some(s) if hits > s.max_hits => out.insert(Signal::MoreHits(site)),
+            Some(_) => false,
+        };
+    }
+    for site in &r.skip_sites {
+        let site = map(site);
+        if !seen.skip_sites.contains(&site) {
+            out.insert(Signal::NewSkip(site));
+        }
+    }
+    if r.failures > seen.max_failures {
+        out.insert(Signal::MoreFailures);
+    }
+    if r.todo > seen.max_todo {
+        out.insert(Signal::MoreTodo);
+    }
+    if finished(r.state) && seen.min_executed.is_some_and(|m| r.executed < m) {
+        out.insert(Signal::FewerExecuted);
+    }
+    out
 }
 
 /// Reads every `*.json` record in `dir`, keyed by trial.
@@ -177,43 +294,33 @@ impl SiteMap for TreeSiteMap {
     }
 }
 
-/// Something the PR run did that main's runs never did.
+/// A trial whose PR run raised signals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub trial: String,
-    /// The worst state main's runs reached (`Pass` for a new trial).
-    pub base_worst: State,
-    pub pr_state: State,
-    /// Failing sites main never showed, in main's line numbers, or the
-    /// PR's own `file:line` (prefixed `new:`) for lines the PR wrote.
-    pub new_sites: BTreeSet<String>,
+    pub signals: BTreeSet<Signal>,
 }
 
 impl Candidate {
-    /// Whether one run of either build shows this candidate's problem. `map`
-    /// translates the run's sites to main's numbering (identity for main).
-    fn shown_by(&self, r: &Record, map: &dyn Fn(&str) -> String) -> bool {
-        r.state > self.base_worst
-            || r.fail_sites
+    /// Whether a run shows one of this candidate's signals. A state signal
+    /// is matched by any state at least as bad.
+    fn shown_by(&self, run: &BTreeSet<Signal>) -> bool {
+        run.iter().any(|s| match s {
+            Signal::State(st) => self
+                .signals
                 .iter()
-                .any(|s| self.new_sites.contains(&map(s)))
+                .any(|c| matches!(c, Signal::State(cs) if st >= cs)),
+            other => self.signals.contains(other),
+        })
     }
 
     pub fn describe(&self) -> String {
-        let mut parts = Vec::new();
-        if self.pr_state > self.base_worst {
-            parts.push(format!("{:?} -> {:?}", self.base_worst, self.pr_state).to_lowercase());
+        let all: Vec<String> = self.signals.iter().map(Signal::to_string).collect();
+        let mut s = all.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+        if all.len() > 6 {
+            s.push_str(&format!(" and {} more", all.len() - 6));
         }
-        if !self.new_sites.is_empty() {
-            let shown: Vec<&str> = self.new_sites.iter().take(5).map(String::as_str).collect();
-            let more = self.new_sites.len().saturating_sub(5);
-            let mut s = format!("new failing checks: {}", shown.join(", "));
-            if more > 0 {
-                s.push_str(&format!(" and {more} more"));
-            }
-            parts.push(s);
-        }
-        parts.join("; ")
+        s
     }
 }
 
@@ -243,23 +350,44 @@ pub fn compare(base: &Baseline, pr: &BTreeMap<String, Record>, map: &dyn SiteMap
     };
     for (trial, r) in pr {
         out.compared += 1;
-        let (base_worst, base_sites) = match base.trials.get(trial) {
-            Some(seen) => (seen.worst(), Some(&seen.fail_sites)),
-            None => (State::Pass, None),
-        };
-        let new_sites: BTreeSet<String> = r
-            .fail_sites
-            .iter()
-            .map(|s| map_site(map, trial, s))
-            .filter(|s| base_sites.is_none_or(|b| !b.contains(s)))
-            .collect();
-        if r.state > base_worst || !new_sites.is_empty() {
+        let signals = signals(r, base.trials.get(trial), &|s| map_site(map, trial, s));
+        if !signals.is_empty() {
             out.candidates.push(Candidate {
                 trial: trial.clone(),
-                base_worst,
-                pr_state: r.state,
-                new_sites,
+                signals,
             });
+        }
+    }
+    out
+}
+
+/// Signals raised in every one of `runs` (full runs of a new main commit)
+/// and absent from `parent`: deterministic regressions that reached main.
+pub fn escapes(
+    parent: &Baseline,
+    runs: &[BTreeMap<String, Record>],
+) -> BTreeMap<String, BTreeSet<Signal>> {
+    let mut out = BTreeMap::new();
+    let Some((first, rest)) = runs.split_first() else {
+        return out;
+    };
+    for (trial, r) in first {
+        let id = |s: &str| s.to_owned();
+        let mut common = signals(r, parent.trials.get(trial), &id);
+        for other in rest {
+            let theirs = other
+                .get(trial)
+                .map(|o| signals(o, parent.trials.get(trial), &id))
+                .unwrap_or_default();
+            common.retain(|s| theirs.contains(s));
+        }
+        if !common.is_empty() {
+            out.insert(trial.clone(), common);
+        }
+    }
+    for trial in parent.trials.keys() {
+        if runs.iter().all(|r| !r.contains_key(trial)) {
+            out.insert(trial.clone(), BTreeSet::from([Signal::State(State::Crash)]));
         }
     }
     out
@@ -284,7 +412,9 @@ pub enum Decision {
 ///
 /// - First round: all PR runs bad and no main run bad rejects
 ///   (p = 0.004); no PR run bad clears; anything else runs more.
-/// - Second round: one-sided Fisher exact test at [`P_REJECT`].
+/// - Second round: main never showed it (in the baseline, by definition,
+///   nor in any re-run) and the PR showed it at least twice: reject.
+///   Otherwise a one-sided Fisher exact test at [`P_REJECT`].
 pub fn decide(n: u32, pr_bad: u32, base_bad: u32) -> Decision {
     if n < SECOND_ROUND {
         return if pr_bad == n && base_bad == 0 {
@@ -295,7 +425,7 @@ pub fn decide(n: u32, pr_bad: u32, base_bad: u32) -> Decision {
             Decision::More
         };
     }
-    if fisher_greater(pr_bad, n, base_bad, n) < P_REJECT {
+    if (base_bad == 0 && pr_bad >= 2) || fisher_greater(pr_bad, n, base_bad, n) < P_REJECT {
         Decision::Reject
     } else {
         Decision::Clear
@@ -330,8 +460,9 @@ pub struct Confirmed {
     pub decision: Option<Decision>,
 }
 
-/// Two builds to re-run candidates on, each with its own prefix and
-/// wineserver so the runs cannot disturb each other.
+/// Two builds to re-run candidates on, each with its own prefix,
+/// wineserver and (with `base_display`) X display, so runs going on at the
+/// same time cannot steal each other's windows or focus.
 pub struct Builds {
     pub base: Config,
     pub pr: Config,
@@ -345,6 +476,7 @@ impl Builds {
         base_tree: &Path,
         pr_tree: &Path,
         scratch: &Path,
+        base_display: Option<std::ffi::OsString>,
     ) -> Result<Self, String> {
         let side =
             |tree: &Path, name: &str| -> Result<(Config, HashMap<String, TestUnit>), String> {
@@ -360,7 +492,10 @@ impl Builds {
                     .collect();
                 Ok((c, units))
             };
-        let (base, base_units) = side(base_tree, "confirm-base")?;
+        let (mut base, base_units) = side(base_tree, "confirm-base")?;
+        if base_display.is_some() {
+            base.display = base_display;
+        }
         let (pr, pr_units) = side(pr_tree, "confirm-pr")?;
         Ok(Builds {
             base,
@@ -374,6 +509,7 @@ impl Builds {
 /// Re-runs each candidate on both builds until [`decide`] settles it or
 /// `budget` runs out. Runs on the two builds go in parallel.
 pub fn confirm(
+    base: &Baseline,
     builds: &Builds,
     map: &dyn SiteMap,
     candidates: Vec<Candidate>,
@@ -419,8 +555,11 @@ pub fn confirm(
                 });
                 let (pr_rec, base_rec) = (pr_rec?, base_rec?);
                 done.runs += 1;
-                done.pr_bad += c.shown_by(&pr_rec, &|s| map_site(map, &c.trial, s)) as u32;
-                done.base_bad += c.shown_by(&base_rec, &|s| s.to_owned()) as u32;
+                let seen = base.trials.get(&c.trial);
+                let pr_signals = signals(&pr_rec, seen, &|s| map_site(map, &c.trial, s));
+                let base_signals = signals(&base_rec, seen, &|s| s.to_owned());
+                done.pr_bad += c.shown_by(&pr_signals) as u32;
+                done.base_bad += c.shown_by(&base_signals) as u32;
             }
             if done.runs < target {
                 break; // out of time
@@ -455,14 +594,15 @@ pub fn confirm(
 mod tests {
     use super::*;
 
-    fn rec(trial: &str, state: State, sites: &[&str]) -> Record {
+    fn rec(trial: &str, state: State, sites: &[(&str, u32)]) -> Record {
         Record {
             trial: trial.into(),
             state,
-            executed: 1,
+            executed: 10,
             todo: 0,
             skipped: 0,
-            fail_sites: sites.iter().map(|s| s.to_string()).collect(),
+            failures: sites.iter().map(|s| s.1).sum(),
+            fail_sites: sites.iter().map(|(s, n)| (s.to_string(), *n)).collect(),
             skip_sites: BTreeSet::new(),
             duration_ms: 0,
         }
@@ -471,13 +611,7 @@ mod tests {
     fn baseline(runs: &[&[Record]]) -> Baseline {
         let mut b = Baseline::default();
         for run in runs {
-            b.runs += 1;
-            for r in *run {
-                let seen = b.trials.entry(r.trial.clone()).or_default();
-                seen.runs += 1;
-                seen.states.insert(r.state);
-                seen.fail_sites.extend(r.fail_sites.clone());
-            }
+            b.add_run(run.iter());
         }
         b
     }
@@ -486,40 +620,63 @@ mod tests {
         records.into_iter().map(|r| (r.trial.clone(), r)).collect()
     }
 
-    #[test]
-    fn union_of_base_runs_is_not_a_candidate() {
-        let b = baseline(&[
-            &[rec("a", State::Pass, &[])],
-            &[rec("a", State::Fail, &["a.c:1"])],
-        ]);
-        let c = compare(
-            &b,
-            &pr(vec![rec("a", State::Fail, &["a.c:1"])]),
-            &SameSources,
-        );
-        assert!(c.candidates.is_empty());
+    fn sigs(b: &Baseline, r: Record) -> BTreeSet<Signal> {
+        let c = compare(b, &pr(vec![r]), &SameSources);
+        c.candidates.into_iter().flat_map(|c| c.signals).collect()
     }
 
     #[test]
-    fn new_site_in_failing_file_and_worse_state_are_candidates() {
-        let b = baseline(&[&[
-            rec("a", State::Fail, &["a.c:1"]),
-            rec("b", State::Fail, &["b.c:1"]),
-        ]]);
-        let c = compare(
-            &b,
-            &pr(vec![
-                rec("a", State::Fail, &["a.c:1", "a.c:2"]),
-                rec("b", State::Crash, &["b.c:1"]),
-            ]),
-            &SameSources,
-        );
-        assert_eq!(c.candidates.len(), 2);
+    fn inside_the_envelope_of_main_runs_is_not_a_candidate() {
+        let b = baseline(&[
+            &[rec("a", State::Pass, &[])],
+            &[rec("a", State::Fail, &[("a.c:1", 1)])],
+        ]);
+        assert!(sigs(&b, rec("a", State::Fail, &[("a.c:1", 1)])).is_empty());
+        assert!(sigs(&b, rec("a", State::Pass, &[])).is_empty());
+    }
+
+    #[test]
+    fn each_signal() {
+        let b = baseline(&[&[rec("a", State::Fail, &[("a.c:1", 2)])]]);
         assert_eq!(
-            c.candidates[0].new_sites.iter().collect::<Vec<_>>(),
-            ["a.c:2"]
+            sigs(&b, rec("a", State::Fail, &[("a.c:1", 2), ("a.c:2", 1)])),
+            BTreeSet::from([Signal::NewSite("a.c:2".into()), Signal::MoreFailures])
         );
-        assert_eq!(c.candidates[1].pr_state, State::Crash);
+        assert_eq!(
+            sigs(&b, rec("a", State::Fail, &[("a.c:1", 5)])),
+            BTreeSet::from([Signal::MoreHits("a.c:1".into()), Signal::MoreFailures])
+        );
+        let mut r = rec("a", State::Fail, &[("a.c:1", 2)]);
+        r.executed = 3;
+        r.todo = 1;
+        r.skip_sites.insert("a.c:9".into());
+        assert_eq!(
+            sigs(&b, r),
+            BTreeSet::from([
+                Signal::FewerExecuted,
+                Signal::MoreTodo,
+                Signal::NewSkip("a.c:9".into())
+            ])
+        );
+        assert!(sigs(&b, rec("a", State::Crash, &[])).contains(&Signal::State(State::Crash)));
+    }
+
+    #[test]
+    fn one_bad_main_run_does_not_excuse_a_crash_or_timeout() {
+        let b = baseline(&[
+            &[rec("a", State::Pass, &[])],
+            &[rec("a", State::Timeout, &[])],
+        ]);
+        assert_eq!(
+            sigs(&b, rec("a", State::Timeout, &[])),
+            BTreeSet::from([Signal::State(State::Timeout)])
+        );
+        // But a pass/fail flip is judged by sites, which the union covers.
+        let b = baseline(&[
+            &[rec("a", State::Pass, &[])],
+            &[rec("a", State::Fail, &[("a.c:1", 1)])],
+        ]);
+        assert!(sigs(&b, rec("a", State::Fail, &[("a.c:1", 1)])).is_empty());
     }
 
     #[test]
@@ -529,7 +686,7 @@ mod tests {
             &b,
             &pr(vec![
                 rec("a", State::Pass, &[]),
-                rec("new", State::Fail, &["n.c:1"]),
+                rec("new", State::Fail, &[("n.c:1", 1)]),
             ]),
             &SameSources,
         );
@@ -539,10 +696,36 @@ mod tests {
     }
 
     #[test]
+    fn confirm_matches_only_the_candidates_own_signals() {
+        let c = Candidate {
+            trial: "a".into(),
+            signals: BTreeSet::from([Signal::NewSite("a.c:2".into()), Signal::State(State::Crash)]),
+        };
+        // Main failing somewhere else does not count as "main shows it too".
+        assert!(!c.shown_by(&BTreeSet::from([Signal::NewSite("a.c:3".into())])));
+        assert!(c.shown_by(&BTreeSet::from([Signal::NewSite("a.c:2".into())])));
+        assert!(c.shown_by(&BTreeSet::from([Signal::State(State::Timeout)])));
+        assert!(!c.shown_by(&BTreeSet::from([Signal::State(State::Fail)])));
+    }
+
+    #[test]
+    fn escapes_need_every_new_run() {
+        let parent = baseline(&[&[rec("a", State::Pass, &[]), rec("b", State::Pass, &[])]]);
+        let bad = pr(vec![
+            rec("a", State::Fail, &[("a.c:1", 1)]),
+            rec("b", State::Pass, &[]),
+        ]);
+        let flaky = pr(vec![
+            rec("a", State::Fail, &[("a.c:1", 1)]),
+            rec("b", State::Fail, &[("b.c:1", 1)]),
+        ]);
+        let e = escapes(&parent, &[bad.clone(), flaky, bad]);
+        assert_eq!(e.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
     fn line_map_follows_inserted_lines() {
-        let base = "a\nb\nc\n";
-        let pr = "a\nNEW\nb\nc\n";
-        let m = line_map(base, pr);
+        let m = line_map("a\nb\nc\n", "a\nNEW\nb\nc\n");
         assert_eq!(m.get(&1), Some(&1));
         assert_eq!(m.get(&2), None);
         assert_eq!(m.get(&3), Some(&2));
@@ -561,13 +744,15 @@ mod tests {
         // Same rate on both builds clears.
         assert_eq!(decide(20, 5, 4), Decision::Clear);
         assert_eq!(decide(20, 12, 3), Decision::Reject);
+        // Never seen on main, reproduced twice on the PR: a new flake.
+        assert_eq!(decide(20, 2, 0), Decision::Reject);
+        assert_eq!(decide(20, 1, 0), Decision::Clear);
     }
 
     #[test]
     fn fisher_matches_known_values() {
         // 5/5 vs 0/5: 1 / C(10,5) = 1/252.
         assert!((fisher_greater(5, 5, 0, 5) - 1.0 / 252.0).abs() < 1e-12);
-        // Equal counts are not significant.
         assert!(fisher_greater(3, 10, 3, 10) > 0.5);
     }
 }

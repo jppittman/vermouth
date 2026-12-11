@@ -10,7 +10,7 @@
 //! incomplete run rather than guessing at counts.
 
 /// Counts from one summary line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub pid: u32,
     pub executed: u32,

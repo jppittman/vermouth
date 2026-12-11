@@ -1,7 +1,12 @@
-# Builds vermouth for x86_64 macOS (build only, for now) and Linux and runs Wine's whole conformance suite
-# on it, `runs` times over, each run split into `shards` jobs. Every job
+# Builds vermouth for x86_64 Linux and runs Wine's whole conformance suite
+# on it, `runs` times over, each run split into 4 shards. Every test job
 # uploads one directory of per-test-file records (see ci/winetest-runner).
 # Called by pr.yml (one run) and main.yml (three runs, the baseline).
+#
+# With `ci-ref` set (PRs: the base commit), the build scripts, test runner
+# and shard script come from that commit's ci/, not the tree under test, so
+# a PR cannot change how its own results are produced. A PR's ci/ changes
+# take effect once merged; until then they are covered by the `rust` job.
 name: wine-suite
 
 on:
@@ -10,15 +15,12 @@ on:
       runs:
         type: string
         default: "[1]"
-      shards:
+      ci-ref:
         type: string
-        default: "[1, 2, 3, 4]"
+        default: ""
 
 permissions:
   contents: read
-
-env:
-  SHARD_COUNT: 4
 
 jobs:
   build-linux:
@@ -26,6 +28,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
       - name: Install dependencies
         run: ci/build/apt-deps.sh
       - uses: actions/cache/restore@v4
@@ -38,7 +43,7 @@ jobs:
           ccache -z -M 4G
           ci/build/linux.sh
           ccache -s
-      # Only main writes the cache, so PRs cannot evict each other's.
+      # Only main writes the cache, so PRs cannot evict or poison it.
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request'
         with:
@@ -61,13 +66,16 @@ jobs:
       fail-fast: false
       matrix:
         run: ${{ fromJSON(inputs.runs) }}
-        shard: ${{ fromJSON(inputs.shards) }}
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
             ci
             rust-toolchain.toml
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
       - name: Install dependencies
         run: ci/build/apt-deps.sh
       - uses: actions/download-artifact@v4
@@ -77,9 +85,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: cargo-nextest }
       - name: Start X and audio
-        run: ci/build/xorg-dummy.sh
-      - name: Run shard ${{ matrix.shard }} of ${{ env.SHARD_COUNT }}
-        run: ci/run-shard.sh "$RUNNER_TEMP/tree" "$RUNNER_TEMP/wt" "${{ matrix.shard }}/$SHARD_COUNT"
+        run: ci/build/xorg-dummy.sh :0
+      - name: Run shard ${{ matrix.shard }} of 4
+        run: ci/run-shard.sh "$RUNNER_TEMP/tree" "$RUNNER_TEMP/wt" "${{ matrix.shard }}/4"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -88,26 +96,3 @@ jobs:
             ${{ runner.temp }}/wt/records
             ${{ runner.temp }}/wt/logs
           retention-days: 30
-
-  build-macos:
-    runs-on: macos-15-intel
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: brew install bison flex mingw-w64 ccache pkgconf freetype gnutls
-      - uses: actions/cache/restore@v4
-        with:
-          path: ~/Library/Caches/ccache
-          key: ccache-macos-${{ github.sha }}
-          restore-keys: ccache-macos-
-      - name: Build
-        run: |
-          ccache -z -M 4G
-          ci/build/macos.sh
-          ccache -s
-      - uses: actions/cache/save@v4
-        if: github.event_name != 'pull_request'
-        with:
-          path: ~/Library/Caches/ccache
-          key: ccache-macos-${{ github.sha }}

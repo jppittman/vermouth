@@ -3,6 +3,9 @@
 //! ```text
 //! wtgate baseline OUT.json RUN_DIR...
 //!     Merge full runs of main's build (directories of records) into a baseline.
+//! wtgate escapes --parent P.json RUN_DIR...
+//!     Signals every full run of a new main commit raised that its parent's
+//!     baseline never showed: regressions that got past the gate. Exit 1 if any.
 //! wtgate check --baseline B.json --records DIR --base-tree T --pr-tree T
 //!              [--budget-secs N] [--scratch DIR]
 //!     Compare a PR run with the baseline, re-run candidates on both builds,
@@ -28,6 +31,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("baseline") if args.len() >= 3 => baseline(&args[1], &args[2..]),
         Some("check") => check(&args[1..]),
+        Some("escapes") => escapes(&args[1..]),
         _ => Err("usage: wtgate baseline OUT.json RUN_DIR... | wtgate check --baseline B --records DIR --base-tree T --pr-tree T".into()),
     };
     match result {
@@ -112,12 +116,13 @@ fn check(args: &[String]) -> Result<bool, String> {
         let mut template = Config::from_env(Path::new("."), &scratch)?
             .ok_or("set WINETEST_TREE to the PR tree")?;
         template.known_failures.clear();
-        let builds = Builds::new(&template, &base_tree, &pr_tree, &scratch)?;
+        let base_display = std::env::var_os("WTGATE_BASE_DISPLAY").filter(|d| !d.is_empty());
+        let builds = Builds::new(&template, &base_tree, &pr_tree, &scratch, base_display)?;
         let mut log = |line: &str| {
             println!("{line}");
             let _ = std::io::stdout().flush();
         };
-        let confirmed = gate::confirm(&builds, &map, cmp.candidates, budget, &mut log)?;
+        let confirmed = gate::confirm(&base, &builds, &map, cmp.candidates, budget, &mut log)?;
         let _ = writeln!(
             report,
             "| test file | what changed | PR bad | main bad | verdict |\n|---|---|---|---|---|"
@@ -160,4 +165,43 @@ fn check(args: &[String]) -> Result<bool, String> {
             .and_then(|mut f| f.write_all(report.as_bytes()));
     }
     Ok(ok)
+}
+
+fn escapes(args: &[String]) -> Result<bool, String> {
+    let parent = flag(args, "--parent").ok_or("missing --parent")?;
+    let parent: Baseline =
+        serde_json::from_str(&fs::read_to_string(parent).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("parent baseline: {e}"))?;
+    let dirs: Vec<&String> = args
+        .iter()
+        .skip_while(|a| *a != "--parent")
+        .skip(2)
+        .collect();
+    if dirs.is_empty() {
+        return Err("no run directories".into());
+    }
+    let runs = dirs
+        .iter()
+        .map(|d| gate::read_records(Path::new(d.as_str())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let found = gate::escapes(&parent, &runs);
+    let mut report = String::from("## Regressions that reached main\n\n");
+    if found.is_empty() {
+        report.push_str(
+            "None: no test file got deterministically worse than on the parent commit.\n",
+        );
+    }
+    for (trial, signals) in &found {
+        let list: Vec<String> = signals.iter().take(8).map(|s| s.to_string()).collect();
+        let _ = writeln!(report, "- `{trial}`: {}", list.join(", "));
+    }
+    print!("{report}");
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(report.as_bytes()));
+    }
+    Ok(found.is_empty())
 }

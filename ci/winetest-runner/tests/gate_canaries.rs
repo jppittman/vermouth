@@ -4,8 +4,10 @@
 //! blocks a clean one, fails here before it can weaken the real gate.
 //!
 //! Each fake build's `wine` reads `<tree>/behaviour`: one `unit mode` per
-//! line. Modes: `pass`, `fail:<line>[,<line>...]` (failing checks in
-//! `<unit>.c`), `crash`, `every<k>:<r>` (fails at line 7 on run n of this build when
+//! line. Modes: `pass`, `fail:<line>[xN][,...]` (failing checks in
+//! `<unit>.c`, N times each), `bail` (passes after 2 checks instead of 9),
+//! `skip:<line>`, `childcrash:<line>` (fails at line 3 and a child crash at
+//! `<line>`), `crash`, `every<k>:<r>` (fails at line 7 on run n of this build when
 //! n % k == r, counting from 0: a flaky test with a known rate).
 
 use std::collections::BTreeMap;
@@ -25,9 +27,13 @@ UNIT="$2"
 TREE=$(dirname "$0")
 MODE=$(awk -v u="$UNIT" '$1 == u { print $2 }' "$TREE/behaviour")
 summary() { [ "$1" = 1 ] && noun=failure || noun=failures
-  echo "0abc:$UNIT: 9 tests executed (0 marked as todo, 0 as flaky, $1 $noun), 0 skipped."; }
+  echo "0abc:$UNIT: ${EXECUTED:-9} tests executed (0 marked as todo, 0 as flaky, $1 $noun), 0 skipped."; }
 case "$MODE" in
   pass) summary 0; exit 0;;
+  bail) EXECUTED=2; summary 0; exit 0;;
+  skip:*) echo "$UNIT.c:${MODE#skip:}: Tests skipped: no device"; summary 0; exit 0;;
+  childcrash:*) echo "$UNIT.c:3: Test failed: no"
+    echo "$UNIT.c:${MODE#childcrash:}: unhandled exception c0000005 in child process 0104"; summary 2; exit 2;;
   crash) echo "0abc:$UNIT: unhandled exception c0000005 at 0000000000001234"; exit 5;;
   every*)
     spec=${MODE#every}; k=${spec%%:*}; r=${spec#*:}
@@ -36,7 +42,10 @@ case "$MODE" in
     summary 0; exit 0;;
   fail:*)
     lines=$(echo "${MODE#fail:}" | tr ',' ' '); k=0
-    for l in $lines; do echo "$UNIT.c:$l: Test failed: no"; k=$((k + 1)); done
+    for item in $lines; do
+      l=${item%x*}; n=1; [ "$item" != "$l" ] && n=${item#*x}
+      i=0; while [ $i -lt "$n" ]; do echo "$UNIT.c:$l: Test failed: row $i"; i=$((i + 1)); k=$((k + 1)); done
+    done
     summary $k; exit $k;;
 esac
 exit 99
@@ -123,13 +132,7 @@ fn gate(
     let pr_tree = tree(root.path(), "pr", pr, pr_src);
     let mut b = Baseline::default();
     for i in 0..3 {
-        b.runs += 1;
-        for r in full_run(&base_tree, &root.path().join(format!("base-run{i}"))).into_values() {
-            let seen = b.trials.entry(r.trial.clone()).or_default();
-            seen.runs += 1;
-            seen.states.insert(r.state);
-            seen.fail_sites.extend(r.fail_sites);
-        }
+        b.add_run(full_run(&base_tree, &root.path().join(format!("base-run{i}"))).values());
     }
     let pr_run = full_run(&pr_tree, &root.path().join("pr-run"));
     let units = discover::discover(&pr_tree).unwrap();
@@ -144,9 +147,11 @@ fn gate(
         &base_tree,
         &pr_tree,
         &root.path().join("confirm"),
+        None,
     )
     .unwrap();
     let confirmed = gate::confirm(
+        &b,
         &builds,
         &map,
         cmp.candidates,
@@ -253,6 +258,39 @@ fn failing_check_on_a_line_the_pr_wrote_blocks() {
     let pr_src = [("a", "l1\nl2\nnew\nl3\nl4\nl5\n")];
     assert_eq!(
         gate(&[("a", "fail:3")], SRC, &[("a", "fail:3,4")], &pr_src),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn more_rows_failing_at_an_already_failing_line_blocks() {
+    assert_eq!(
+        gate(&[("a", "fail:3x2")], SRC, &[("a", "fail:3x9")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn test_that_now_bails_out_early_blocks() {
+    // Still "passes", with far fewer checks: e.g. win_skip on a missing export.
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "bail")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn new_skip_blocks() {
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "skip:4")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn child_crash_in_an_already_failing_file_blocks() {
+    assert_eq!(
+        gate(&[("a", "fail:3")], SRC, &[("a", "childcrash:5")], SRC),
         Verdict::Block
     );
 }

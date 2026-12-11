@@ -9,12 +9,10 @@ status=0
 while IFS= read -r manifest; do
   dir=$(dirname "$manifest")
   echo "::group::$dir"
-  (
-    cd "$dir"
-    cargo fmt --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
-  ) || { echo "::error::$dir: rustfmt, clippy or tests failed"; status=1; }
+  # Each command on its own: `set -e` does not apply inside ( ... ) || ...
+  for cmd in "cargo fmt --check" "cargo clippy --locked --all-targets -- -D warnings" "cargo test --locked"; do
+    (cd "$dir" && $cmd) || { echo "::error::$dir: $cmd failed"; status=1; }
+  done
   echo "::endgroup::"
 done < <(git ls-files '*Cargo.toml' | sort)
 exit $status
