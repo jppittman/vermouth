@@ -1,0 +1,29 @@
+[package]
+name = "vermouth-crypt32"
+version = "0.1.0"
+edition = "2024"
+description = "Wine crypt32 unix backend in Rust: PFX import and root certificate loading, replacing GnuTLS"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+name = "vermouth_crypt32"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+p12-keystore = "0.4"
+x509-parser = "0.18"
+pkcs8 = "0.11"
+pkcs1 = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[build-dependencies]
+bindgen = "0.73"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+panic = "unwind"
