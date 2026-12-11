@@ -165,7 +165,7 @@ jobs:
         working-directory: base-src/ci/winetest-runner
         run: |
           export WINETEST_TREE="$RUNNER_TEMP/pr" WINETEST_DISPLAY=:0 WTGATE_BASE_DISPLAY=:1
-          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+          . ../wine-env.sh
           cargo run -q --locked --release --bin wtgate -- check \
             --baseline "$GITHUB_WORKSPACE/dl/baseline/baseline.json" \
             --records "$GITHUB_WORKSPACE/records" \

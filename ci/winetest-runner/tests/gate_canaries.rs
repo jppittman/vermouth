@@ -6,7 +6,8 @@
 //! Each fake build's `wine` reads `<tree>/behaviour`: one `unit mode` per
 //! line. Modes: `pass`, `fail:<line>[xN][,...]` (failing checks in
 //! `<unit>.c`, N times each), `bail` (passes after 2 checks instead of 9),
-//! `skip:<line>`, `childcrash:<line>` (fails at line 3 and a child crash at
+//! `skip:<line>`, `mismatch` (passes, but a Rust module's check mode
+//! reports a difference from C), `childcrash:<line>` (fails at line 3 and a child crash at
 //! `<line>`), `crash`, `every<k>:<r>` (fails at line 7 on run n of this build when
 //! n % k == r, counting from 0: a flaky test with a known rate).
 
@@ -30,6 +31,7 @@ summary() { [ "$1" = 1 ] && noun=failure || noun=failures
   echo "0abc:$UNIT: ${EXECUTED:-9} tests executed (0 marked as todo, 0 as flaky, $1 $noun), 0 skipped."; }
 case "$MODE" in
   pass) summary 0; exit 0;;
+  mismatch) echo "0124:err:vermouth:check_report dib mismatch: solid_rects, 8"; summary 0; exit 0;;
   bail) EXECUTED=2; summary 0; exit 0;;
   skip:*) echo "$UNIT.c:${MODE#skip:}: Tests skipped: no device"; summary 0; exit 0;;
   childcrash:*) echo "$UNIT.c:3: Test failed: no"
@@ -291,6 +293,14 @@ fn new_skip_blocks() {
 fn child_crash_in_an_already_failing_file_blocks() {
     assert_eq!(
         gate(&[("a", "fail:3")], SRC, &[("a", "childcrash:5")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn check_mode_mismatch_blocks_even_when_the_test_passes() {
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "mismatch")], SRC),
         Verdict::Block
     );
 }

@@ -280,8 +280,14 @@ pub fn line_map(base: &str, pr: &str) -> HashMap<usize, usize> {
 
 impl SiteMap for TreeSiteMap {
     fn to_base(&self, trial: &str, site: &str) -> Option<String> {
-        let (file, line) = site.rsplit_once(':')?;
-        let line: usize = line.parse().ok()?;
+        // Sites that are not `file:line` (check-mode mismatches) carry no
+        // line number and map to themselves.
+        let Some((file, line)) = site
+            .rsplit_once(':')
+            .and_then(|(f, l)| Some((f, l.parse::<usize>().ok()?)))
+        else {
+            return Some(site.to_owned());
+        };
         let Some(dir) = self.test_dirs.get(trial) else {
             return Some(site.to_owned());
         };
