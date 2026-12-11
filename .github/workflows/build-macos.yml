@@ -22,8 +22,18 @@ jobs:
       - name: Use the trusted ci/
         if: inputs.ci-ref != ''
         run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      # Install only what is missing, from bottles: no auto-update, and no
+      # upgrading of formulas the image already has. Otherwise a brew-side
+      # change can turn this step into hours of source builds (it once
+      # rebuilt llvm) and block every PR. A hang here fails fast.
       - name: Install dependencies
-        run: brew install bison flex mingw-w64 ccache pkgconf freetype gnutls
+        timeout-minutes: 20
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install --quiet bison flex mingw-w64 ccache pkgconf freetype gnutls
       - uses: actions/cache/restore@v4
         with:
           path: ~/Library/Caches/ccache
