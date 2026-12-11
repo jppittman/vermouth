@@ -8177,7 +8177,7 @@ primitive_funcs funcs_8 =
     halftone_8
 };
 
-const primitive_funcs funcs_4 =
+primitive_funcs funcs_4 =
 {
     solid_rects_4,
     solid_line_4,
@@ -8199,7 +8199,7 @@ const primitive_funcs funcs_4 =
     halftone_4
 };
 
-const primitive_funcs funcs_1 =
+primitive_funcs funcs_1 =
 {
     solid_rects_1,
     solid_line_1,
@@ -8331,6 +8331,36 @@ DECLARE(create_dither_masks_8)
 DECLARE(stretch_row_8)
 DECLARE(shrink_row_8)
 DECLARE(halftone_8)
+DECLARE(solid_rects_4)
+DECLARE(solid_line_4)
+DECLARE(pattern_rects_4)
+DECLARE(copy_rect_4)
+DECLARE(blend_rects_4)
+DECLARE(gradient_rect_4)
+DECLARE(mask_rect_4)
+DECLARE(draw_glyph_4)
+DECLARE(get_pixel_4)
+DECLARE(convert_to_4)
+DECLARE(create_rop_masks_4)
+DECLARE(create_dither_masks_4)
+DECLARE(stretch_row_4)
+DECLARE(shrink_row_4)
+DECLARE(halftone_4)
+DECLARE(solid_rects_1)
+DECLARE(solid_line_1)
+DECLARE(pattern_rects_1)
+DECLARE(copy_rect_1)
+DECLARE(blend_rects_1)
+DECLARE(gradient_rect_1)
+DECLARE(mask_rect_null)
+DECLARE(draw_glyph_1)
+DECLARE(get_pixel_1)
+DECLARE(convert_to_1)
+DECLARE(create_rop_masks_1)
+DECLARE(create_dither_masks_1)
+DECLARE(stretch_row_1)
+DECLARE(shrink_row_1)
+DECLARE(halftone_1)
 #undef DECLARE
 
 static const primitive_funcs vermouth_funcs_8888 =
@@ -8464,6 +8494,50 @@ static const primitive_funcs vermouth_funcs_8 =
     V(shrink_row_8),
     V(halftone_8)
 };
+
+static const primitive_funcs vermouth_funcs_4 =
+{
+    V(solid_rects_4),
+    V(solid_line_4),
+    V(pattern_rects_4),
+    V(copy_rect_4),
+    V(blend_rects_4),
+    V(gradient_rect_4),
+    V(mask_rect_4),
+    V(draw_glyph_4),
+    V(draw_subpixel_glyph_null),
+    V(get_pixel_4),
+    V(colorref_to_pixel_colortable),
+    V(pixel_to_colorref_colortable),
+    V(convert_to_4),
+    V(create_rop_masks_4),
+    V(create_dither_masks_4),
+    V(stretch_row_4),
+    V(shrink_row_4),
+    V(halftone_4)
+};
+
+static const primitive_funcs vermouth_funcs_1 =
+{
+    V(solid_rects_1),
+    V(solid_line_1),
+    V(pattern_rects_1),
+    V(copy_rect_1),
+    V(blend_rects_1),
+    V(gradient_rect_1),
+    V(mask_rect_null),
+    V(draw_glyph_1),
+    V(draw_subpixel_glyph_null),
+    V(get_pixel_1),
+    V(colorref_to_pixel_colortable),
+    V(pixel_to_colorref_colortable),
+    V(convert_to_1),
+    V(create_rop_masks_1),
+    V(create_dither_masks_1),
+    V(stretch_row_1),
+    V(shrink_row_1),
+    V(halftone_1)
+};
 #undef V
 
 /*
@@ -8482,7 +8556,7 @@ struct check_pair
     const primitive_funcs *rust;
 };
 
-static struct check_pair check_pairs[6];
+static struct check_pair check_pairs[8];
 static LONG check_mismatches;
 
 static const struct check_pair *check_pair_of( const dib_info *dib )
@@ -8725,8 +8799,8 @@ static const primitive_funcs check_funcs =
 /***********************************************************************
  *           init_dib_primitives
  *
- * Picks the primitives for 32, 24, 16 and 8 bpp (funcs_8888, funcs_32,
- * funcs_24, funcs_555, funcs_16 and funcs_8): Rust (vermouth-dib) by
+ * Picks the primitives of every format (funcs_8888, funcs_32, funcs_24,
+ * funcs_555, funcs_16, funcs_8, funcs_4 and funcs_1): Rust (vermouth-dib) by
  * default, or the C ones above with WINE_DIB_BACKEND=c. VERMOUTH_CHECK=1
  * compares the two (see check_funcs). Called once, before any drawing.
  */
@@ -8741,6 +8815,8 @@ void init_dib_primitives(void)
         { &funcs_555, &vermouth_funcs_555 },
         { &funcs_16, &vermouth_funcs_16 },
         { &funcs_8, &vermouth_funcs_8 },
+        { &funcs_4, &vermouth_funcs_4 },
+        { &funcs_1, &vermouth_funcs_1 },
     };
     const char *env = getenv( "WINE_DIB_BACKEND" ), *check = getenv( "VERMOUTH_CHECK" );
     BOOL checking = check && *check && strcmp( check, "0" );

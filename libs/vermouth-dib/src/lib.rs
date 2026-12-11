@@ -1,5 +1,6 @@
 //! vermouth-dib: the DIB engine's primitives in Rust: dibdrv's `funcs_8888`,
-//! `funcs_32`, `funcs_24`, `funcs_555`, `funcs_16` and `funcs_8`.
+//! `funcs_32`, `funcs_24`, `funcs_555`, `funcs_16`, `funcs_8`, `funcs_4` and
+//! `funcs_1`, which is every format.
 //!
 //! dlls/win32u/dibdrv/primitives.c fills those tables with the functions
 //! below unless WINE_DIB_BACKEND=c. VERMOUTH_CHECK=1 runs both the C and
@@ -638,10 +639,10 @@ pub unsafe extern "C" fn vermouth_dib_convert_to_8(
     dst: *mut dib_info,
     src: *const dib_info,
     src_rect: *const RECT,
-    _dither: BOOL,
+    dither: BOOL,
 ) {
     guard((), || unsafe {
-        palette::convert_to(&dib(dst), &dib(src), &*src_rect)
+        palette::convert_to(&dib(dst), &dib(src), &*src_rect, dither != 0)
     })
 }
 
@@ -658,7 +659,7 @@ pub unsafe extern "C" fn vermouth_dib_create_dither_masks_8(
         let (dib, bits) = (&*dib, &*bits);
         let and = Surface::new(bits.and.cast(), dib.stride, dib.height);
         let xor = Surface::new(bits.xor.cast(), dib.stride, dib.height);
-        palette::create_dither_masks(&and, &xor, rop2 as u32, color)
+        palette::create_dither_masks(&and, &xor, dib.bit_count, rop2 as u32, color)
     })
 }
 
@@ -674,6 +675,17 @@ pub unsafe extern "C" fn vermouth_dib_halftone_8(
     guard((), || unsafe {
         palette::halftone(&dib(dst), &*dst_coords, &dib(src), &*src_coords)
     })
+}
+
+/// 1-bpp DIBs take no masked blits through this primitive.
+#[unsafe(no_mangle)]
+pub extern "C" fn vermouth_dib_mask_rect_null(
+    _dst: *const dib_info,
+    _rc: *const RECT,
+    _src: *const dib_info,
+    _origin: *const POINT,
+    _rop2: c_int,
+) {
 }
 
 /// Exports `$name` as another name for `$target`: the primitives above read
@@ -806,6 +818,81 @@ aliases! {
     vermouth_dib_shrink_row_8 = vermouth_dib_shrink_row_32(
         dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
         src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_solid_rects_4 = vermouth_dib_solid_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, and: u32, xor: u32);
+    vermouth_dib_solid_line_4 = vermouth_dib_solid_line_32(
+        dib: *const dib_info, start: *const POINT, params: *const line_params, and: u32, xor: u32);
+    vermouth_dib_pattern_rects_4 = vermouth_dib_pattern_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, origin: *const POINT,
+        brush: *const dib_info, bits: *const rop_mask_bits);
+    vermouth_dib_copy_rect_4 = vermouth_dib_copy_rect_32(
+        dst: *const dib_info, rc: *const RECT, src: *const dib_info, origin: *const POINT,
+        rop2: c_int, overlap: c_int);
+    vermouth_dib_blend_rects_4 = vermouth_dib_blend_rects_8(
+        dst: *const dib_info, num: c_int, rc: *const RECT, src: *const dib_info,
+        offset: *const POINT, blend: BLENDFUNCTION);
+    vermouth_dib_gradient_rect_4 = vermouth_dib_gradient_rect_8(
+        dib: *const dib_info, rc: *const RECT, v: *const TRIVERTEX, mode: c_int) -> BOOL;
+    vermouth_dib_draw_glyph_4 = vermouth_dib_draw_glyph_8(
+        dst: *const dib_info, rc: *const RECT, glyph: *const dib_info, origin: *const POINT,
+        text_pixel: u32, ranges: *const intensity_range);
+    vermouth_dib_get_pixel_4 = vermouth_dib_get_pixel_32(
+        dib: *const dib_info, x: c_int, y: c_int) -> u32;
+    vermouth_dib_convert_to_4 = vermouth_dib_convert_to_8(
+        dst: *mut dib_info, src: *const dib_info, src_rect: *const RECT, dither: BOOL);
+    vermouth_dib_create_rop_masks_4 = vermouth_dib_create_rop_masks_32(
+        dib: *const dib_info, hatch: *const u8, fg: *const rop_mask, bg: *const rop_mask,
+        bits: *mut rop_mask_bits);
+    vermouth_dib_create_dither_masks_4 = vermouth_dib_create_dither_masks_8(
+        dib: *const dib_info, rop2: c_int, color: u32, bits: *mut rop_mask_bits);
+    vermouth_dib_stretch_row_4 = vermouth_dib_stretch_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_shrink_row_4 = vermouth_dib_shrink_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_halftone_4 = vermouth_dib_halftone_8(
+        dst: *const dib_info, dst_coords: *const bitblt_coords, src: *const dib_info,
+        src_coords: *const bitblt_coords);
+    vermouth_dib_mask_rect_4 = vermouth_dib_mask_rect_32(
+        dst: *const dib_info, rc: *const RECT, src: *const dib_info, origin: *const POINT,
+        rop2: c_int);
+    vermouth_dib_solid_rects_1 = vermouth_dib_solid_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, and: u32, xor: u32);
+    vermouth_dib_solid_line_1 = vermouth_dib_solid_line_32(
+        dib: *const dib_info, start: *const POINT, params: *const line_params, and: u32, xor: u32);
+    vermouth_dib_pattern_rects_1 = vermouth_dib_pattern_rects_32(
+        dib: *const dib_info, num: c_int, rc: *const RECT, origin: *const POINT,
+        brush: *const dib_info, bits: *const rop_mask_bits);
+    vermouth_dib_copy_rect_1 = vermouth_dib_copy_rect_32(
+        dst: *const dib_info, rc: *const RECT, src: *const dib_info, origin: *const POINT,
+        rop2: c_int, overlap: c_int);
+    vermouth_dib_blend_rects_1 = vermouth_dib_blend_rects_8(
+        dst: *const dib_info, num: c_int, rc: *const RECT, src: *const dib_info,
+        offset: *const POINT, blend: BLENDFUNCTION);
+    vermouth_dib_gradient_rect_1 = vermouth_dib_gradient_rect_8(
+        dib: *const dib_info, rc: *const RECT, v: *const TRIVERTEX, mode: c_int) -> BOOL;
+    vermouth_dib_draw_glyph_1 = vermouth_dib_draw_glyph_8(
+        dst: *const dib_info, rc: *const RECT, glyph: *const dib_info, origin: *const POINT,
+        text_pixel: u32, ranges: *const intensity_range);
+    vermouth_dib_get_pixel_1 = vermouth_dib_get_pixel_32(
+        dib: *const dib_info, x: c_int, y: c_int) -> u32;
+    vermouth_dib_convert_to_1 = vermouth_dib_convert_to_8(
+        dst: *mut dib_info, src: *const dib_info, src_rect: *const RECT, dither: BOOL);
+    vermouth_dib_create_rop_masks_1 = vermouth_dib_create_rop_masks_32(
+        dib: *const dib_info, hatch: *const u8, fg: *const rop_mask, bg: *const rop_mask,
+        bits: *mut rop_mask_bits);
+    vermouth_dib_create_dither_masks_1 = vermouth_dib_create_dither_masks_8(
+        dib: *const dib_info, rop2: c_int, color: u32, bits: *mut rop_mask_bits);
+    vermouth_dib_stretch_row_1 = vermouth_dib_stretch_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_shrink_row_1 = vermouth_dib_shrink_row_32(
+        dst: *const dib_info, dst_start: *const POINT, src: *const dib_info,
+        src_start: *const POINT, params: *const stretch_params, mode: c_int, keep_dst: BOOL);
+    vermouth_dib_halftone_1 = vermouth_dib_halftone_8(
+        dst: *const dib_info, dst_coords: *const bitblt_coords, src: *const dib_info,
+        src_coords: *const bitblt_coords);
 }
 
 #[cfg(test)]

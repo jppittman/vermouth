@@ -783,6 +783,22 @@ pub fn shrink_row(
     }
 }
 
+/// The 1- and 4-bpp halftones clear a byte as they start writing it at its
+/// first pixel, so the pixels after the last one written in that byte end
+/// up zero. Does the same for row `y` after `w` pixels from 0.
+fn zero_last_byte_tail(dst: &Dib, y: i32, w: i32) {
+    if w <= 0 {
+        return;
+    }
+    let per_byte = 8 / dst.info.bit_count;
+    let last = dst.col(w - 1);
+    let byte_start = last - last.rem_euclid(per_byte);
+    let tail = byte_start + per_byte - (last + 1);
+    if byte_start >= dst.col(0) && tail > 0 {
+        dst.write(w, y, &vec![0; tail as usize]);
+    }
+}
+
 fn bounding_rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     let mut r = RECT {
         left: x,
@@ -890,6 +906,9 @@ pub(crate) fn halftone_with(
         }
         // The C code offsets the destination rectangle to the origin.
         dst.write(0, dy, &out);
+        if dst.info.bit_count < 8 {
+            zero_last_byte_tail(dst, dy, dst_w);
+        }
         fy += inc_y;
     }
 }
