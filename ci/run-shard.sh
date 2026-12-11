@@ -26,7 +26,8 @@ for rec in "$scratch"/records/*.json; do
   [ "$state" = pass ] && continue
   trial=$(jq -r .trial "$rec")
   echo "$trial: $state, $(jq -r .failures "$rec") failures, $(jq -r .executed "$rec") executed"
-  grep -m4 -E ': Test failed: |unhandled exception|^wine: |^err:|in child process' "$scratch/logs/${trial//::/-}.log" 2>/dev/null | cut -c1-200 | sed 's/^/    /' || true
+  log="$scratch/logs/${trial//::/-}.log"
+  { grep -m8 -E ': Test failed: |unhandled exception|^wine: |^err:|in child process' "$log"; echo "    ... last lines:"; tail -n 30 "$log"; } 2>/dev/null | cut -c1-240 | sed 's/^/    /' || true
 done
 echo "::endgroup::"
 got=$(find "$scratch/records" -name '*.json' 2>/dev/null | wc -l)
