@@ -45,11 +45,25 @@ fn map_file(path: &std::path::Path) -> Option<Mapping> {
     if len == 0 {
         return None;
     }
-    let ptr = unsafe { sys::mmap(std::ptr::null_mut(), len, sys::PROT_READ, sys::MAP_PRIVATE, file.as_raw_fd(), 0) };
+    let ptr = unsafe {
+        sys::mmap(
+            std::ptr::null_mut(),
+            len,
+            sys::PROT_READ,
+            sys::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
     if ptr as isize == -1 {
         return None;
     }
-    Some(Mapping { ptr: ptr as *mut u8, len, dev: meta.dev(), ino: meta.ino() })
+    Some(Mapping {
+        ptr: ptr as *mut u8,
+        len,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
 }
 
 /// map_font_file: one mapping per file, shared by every font that uses it.
@@ -57,7 +71,11 @@ pub fn map_font_file(path: &std::path::Path) -> Option<Arc<Mapping>> {
     let meta = std::fs::metadata(path).ok()?;
     let mut list = MAPPINGS.lock().unwrap();
     list.retain(|w| w.strong_count() > 0);
-    if let Some(m) = list.iter().filter_map(Weak::upgrade).find(|m| m.dev == meta.dev() && m.ino == meta.ino()) {
+    if let Some(m) = list
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|m| m.dev == meta.dev() && m.ino == meta.ino())
+    {
         return Some(m);
     }
     let m = Arc::new(map_file(path)?);
@@ -75,17 +93,38 @@ pub struct FontData {
 impl FontData {
     pub fn shared(m: Arc<Mapping>) -> Self {
         let bytes = unsafe { std::slice::from_raw_parts(m.ptr, m.len) };
-        Self { _mapping: Some(m), _owned: None, bytes }
+        Self {
+            _mapping: Some(m),
+            _owned: None,
+            bytes,
+        }
     }
     pub fn temporary(path: &std::path::Path) -> Option<Self> {
         let m = map_file(path)?;
         let bytes = unsafe { std::slice::from_raw_parts(m.ptr, m.len) };
-        Some(Self { _mapping: None, _owned: Some(m), bytes })
+        Some(Self {
+            _mapping: None,
+            _owned: Some(m),
+            bytes,
+        })
     }
     /// Memory that win32u keeps alive for as long as the font exists.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be NULL or valid for reads of `len` bytes for as long as
+    /// the returned value is alive.
     pub unsafe fn borrowed(ptr: *const u8, len: usize) -> Self {
-        let bytes = if ptr.is_null() { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
-        Self { _mapping: None, _owned: None, bytes }
+        let bytes = if ptr.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(ptr, len)
+        };
+        Self {
+            _mapping: None,
+            _owned: None,
+            bytes,
+        }
     }
     pub fn bytes(&self) -> &'static [u8] {
         self.bytes
@@ -218,7 +257,12 @@ pub struct GlyphMetrics {
 pub enum GlyphImage {
     Outline(Outline),
     /// 1 bit per pixel, MSB first.
-    Bitmap { width: usize, rows: usize, pitch: usize, buffer: Vec<u8> },
+    Bitmap {
+        width: usize,
+        rows: usize,
+        pitch: usize,
+        buffer: Vec<u8>,
+    },
 }
 
 pub struct LoadedGlyph {
@@ -255,7 +299,10 @@ impl HintTarget {
             HintTarget::LcdV => SmoothMode::VerticalLcd.into(),
         };
         /* FreeType never autohints TrueType unless asked; use the font's own hints */
-        HintingOptions { engine: Engine::Interpreter, target }
+        HintingOptions {
+            engine: Engine::Interpreter,
+            target,
+        }
     }
 }
 
@@ -285,7 +332,8 @@ fn be16(d: &[u8], o: usize) -> Option<u16> {
     d.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 fn be32(d: &[u8], o: usize) -> Option<u32> {
-    d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    d.get(o..o + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// Offset of the face's table directory in the file.
@@ -336,12 +384,27 @@ impl SfntFace {
                 x_avg_char_width: o.x_avg_char_width(),
                 us_weight_class: o.us_weight_class(),
                 fs_type: o.fs_type(),
-                y_subscript: [o.y_subscript_x_size(), o.y_subscript_y_size(), o.y_subscript_x_offset(), o.y_subscript_y_offset()],
-                y_superscript: [o.y_superscript_x_size(), o.y_superscript_y_size(), o.y_superscript_x_offset(), o.y_superscript_y_offset()],
+                y_subscript: [
+                    o.y_subscript_x_size(),
+                    o.y_subscript_y_size(),
+                    o.y_subscript_x_offset(),
+                    o.y_subscript_y_offset(),
+                ],
+                y_superscript: [
+                    o.y_superscript_x_size(),
+                    o.y_superscript_y_size(),
+                    o.y_superscript_x_offset(),
+                    o.y_superscript_y_offset(),
+                ],
                 y_strikeout_size: o.y_strikeout_size(),
                 y_strikeout_position: o.y_strikeout_position(),
                 panose,
-                ul_unicode_range: [o.ul_unicode_range_1(), o.ul_unicode_range_2(), o.ul_unicode_range_3(), o.ul_unicode_range_4()],
+                ul_unicode_range: [
+                    o.ul_unicode_range_1(),
+                    o.ul_unicode_range_2(),
+                    o.ul_unicode_range_3(),
+                    o.ul_unicode_range_4(),
+                ],
                 fs_selection: o.fs_selection().bits(),
                 us_first_char_index: o.us_first_char_index(),
                 us_last_char_index: o.us_last_char_index(),
@@ -350,7 +413,10 @@ impl SfntFace {
                 s_typo_line_gap: o.s_typo_line_gap(),
                 us_win_ascent: o.us_win_ascent(),
                 us_win_descent: o.us_win_descent(),
-                ul_code_page_range: [o.ul_code_page_range_1().unwrap_or(0), o.ul_code_page_range_2().unwrap_or(0)],
+                ul_code_page_range: [
+                    o.ul_code_page_range_1().unwrap_or(0),
+                    o.ul_code_page_range_2().unwrap_or(0),
+                ],
                 sx_height: o.sx_height().unwrap_or(0),
                 s_cap_height: o.s_cap_height().unwrap_or(0),
                 us_default_char: o.us_default_char().unwrap_or(0),
@@ -362,7 +428,10 @@ impl SfntFace {
             is_fixed_pitch: p.is_fixed_pitch() != 0,
         });
         let num_glyphs = font.maxp().map(|m| m.num_glyphs() as u32).unwrap_or(0);
-        let vmtx = match (font.table_data(Tag::new(b"vhea")), font.table_data(Tag::new(b"vmtx"))) {
+        let vmtx = match (
+            font.table_data(Tag::new(b"vhea")),
+            font.table_data(Tag::new(b"vmtx")),
+        ) {
             (Some(vhea), Some(vmtx)) => be16(vhea.as_bytes(), 34).map(|n| (vmtx.as_bytes(), n)),
             _ => None,
         };
@@ -373,11 +442,17 @@ impl SfntFace {
                 if rec.platform_id() == PlatformId::Unknown {
                     continue;
                 }
-                let Ok(subtable) = rec.subtable(cmap.offset_data()) else { continue };
+                let Ok(subtable) = rec.subtable(cmap.offset_data()) else {
+                    continue;
+                };
                 if matches!(subtable, CmapSubtable::Format14(_)) {
                     continue; /* variation sequences are not a charmap */
                 }
-                cmaps.push(CmapRecord { platform, encoding: record_encoding(platform, rec.encoding_id()), subtable });
+                cmaps.push(CmapRecord {
+                    platform,
+                    encoding: record_encoding(platform, rec.encoding_id()),
+                    subtable,
+                });
             }
         }
         let outlines = font.outline_glyphs();
@@ -407,8 +482,15 @@ impl SfntFace {
         };
         face.family_name = crate::names::face_name(&face, 1, crate::names::ENGLISH);
         /* FreeType selects a Unicode charmap when the face is opened */
-        face.charmap = face.cmaps.iter().rposition(|c| c.encoding == Encoding::Unicode && c.platform == 3)
-            .or_else(|| face.cmaps.iter().position(|c| c.encoding == Encoding::Unicode));
+        face.charmap = face
+            .cmaps
+            .iter()
+            .rposition(|c| c.encoding == Encoding::Unicode && c.platform == 3)
+            .or_else(|| {
+                face.cmaps
+                    .iter()
+                    .position(|c| c.encoding == Encoding::Unicode)
+            });
         Some(face)
     }
 
@@ -474,7 +556,9 @@ impl SfntFace {
     }
 
     pub fn charmap_encoding(&self) -> Encoding {
-        self.charmap.map(|i| self.cmaps[i].encoding).unwrap_or(Encoding::None)
+        self.charmap
+            .map(|i| self.cmaps[i].encoding)
+            .unwrap_or(Encoding::None)
     }
 
     /// select_charmap: prefer the Microsoft table, then Mac, ISO, Unicode, others.
@@ -492,7 +576,11 @@ impl SfntFace {
                 by_platform[slot] = Some(i);
             }
         }
-        let pick = by_platform[3].or(by_platform[1]).or(by_platform[2]).or(by_platform[0]).or(by_platform[4]);
+        let pick = by_platform[3]
+            .or(by_platform[1])
+            .or(by_platform[2])
+            .or(by_platform[0])
+            .or(by_platform[4]);
         if pick.is_some() {
             self.charmap = pick;
         }
@@ -508,13 +596,19 @@ impl SfntFace {
     /// FT_Get_Char_Index
     pub fn char_index(&self, code: u32) -> u32 {
         let Some(i) = self.charmap else { return 0 };
-        self.cmaps[i].subtable.map_codepoint(code).map(|g| g.to_u32()).unwrap_or(0)
+        self.cmaps[i]
+            .subtable
+            .map_codepoint(code)
+            .map(|g| g.to_u32())
+            .unwrap_or(0)
     }
 
     /// Every (char code, glyph) of the selected charmap, ascending by char
     /// code, without unmapped codes (FT_Get_First_Char / FT_Get_Next_Char).
     pub fn char_map_entries(&self) -> Vec<(u32, u32)> {
-        let Some(i) = self.charmap else { return Vec::new() };
+        let Some(i) = self.charmap else {
+            return Vec::new();
+        };
         let mut v: Vec<(u32, u32)> = self.cmaps[i]
             .subtable
             .iter()
@@ -535,11 +629,20 @@ impl SfntFace {
         *self.hinters.lock().unwrap() = [None, None, None, None];
     }
 
-    fn with_hinter<R>(&self, target: HintTarget, f: impl FnOnce(Option<&HintingInstance>) -> R) -> R {
+    fn with_hinter<R>(
+        &self,
+        target: HintTarget,
+        f: impl FnOnce(Option<&HintingInstance>) -> R,
+    ) -> R {
         let mut hinters = self.hinters.lock().unwrap();
         let slot = &mut hinters[target.index()];
         if slot.is_none() {
-            let inst = HintingInstance::new(&self.outlines, Size::new(self.ppem as f32), LocationRef::default(), target.options());
+            let inst = HintingInstance::new(
+                &self.outlines,
+                Size::new(self.ppem as f32),
+                LocationRef::default(),
+                target.options(),
+            );
             if let Err(e) = &inst {
                 fwarn!("hinting setup failed at ppem {}: {:?}", self.ppem, e);
             }
@@ -550,7 +653,11 @@ impl SfntFace {
 
     fn advance_units(&self, gid: u32) -> i64 {
         let hmtx = self.table(b"hmtx");
-        let n = self.font.hhea().map(|h| h.number_of_h_metrics() as u32).unwrap_or(0);
+        let n = self
+            .font
+            .hhea()
+            .map(|h| h.number_of_h_metrics() as u32)
+            .unwrap_or(0);
         let Some(hmtx) = hmtx else { return 0 };
         if n == 0 {
             return 0;
@@ -569,13 +676,15 @@ impl SfntFace {
         let tsb = if gid < n as u32 {
             be16(vmtx, idx * 4 + 2)? as i16 as i64
         } else {
-            be16(vmtx, n as usize * 4 + (gid - n as u32) as usize * 2).map(|v| v as i16 as i64).unwrap_or(0)
+            be16(vmtx, n as usize * 4 + (gid - n as u32) as usize * 2)
+                .map(|v| v as i16 as i64)
+                .unwrap_or(0)
         };
         Some((adv, tsb))
     }
 
     /// FT_Load_Glyph for an outline glyph.
-    pub fn load_glyph(&self, glyph: u32, flags: LoadFlags) -> Result<LoadedGlyph, ()> {
+    pub(crate) fn load_glyph(&self, glyph: u32, flags: LoadFlags) -> Result<LoadedGlyph, ()> {
         if glyph >= self.num_glyphs.max(1) && self.num_glyphs != 0 {
             return Err(());
         }
@@ -586,10 +695,16 @@ impl SfntFace {
         let adjusted = if hinted {
             self.with_hinter(flags.target, |inst| match inst {
                 Some(inst) => og.draw(DrawSettings::hinted(inst, flags.pedantic), &mut builder),
-                None => og.draw(DrawSettings::unhinted(Size::new(self.ppem as f32), LocationRef::default()), &mut builder),
+                None => og.draw(
+                    DrawSettings::unhinted(Size::new(self.ppem as f32), LocationRef::default()),
+                    &mut builder,
+                ),
             })
         } else {
-            og.draw(DrawSettings::unhinted(Size::new(self.ppem as f32), LocationRef::default()), &mut builder)
+            og.draw(
+                DrawSettings::unhinted(Size::new(self.ppem as f32), LocationRef::default()),
+                &mut builder,
+            )
         };
         let adjusted = adjusted.map_err(|e| fwarn!("glyph {glyph:#x}: {e:?}"))?;
         let outline = builder.finish();
@@ -602,7 +717,10 @@ impl SfntFace {
             hori_bearing_x: cbox.x_min,
             hori_bearing_y: cbox.y_max,
             hori_advance: if hinted {
-                adjusted.advance_width.map(|a| (a as f64 * 64.0).round() as Pos).unwrap_or_else(|| pix_round(linear))
+                adjusted
+                    .advance_width
+                    .map(|a| (a as f64 * 64.0).round() as Pos)
+                    .unwrap_or_else(|| pix_round(linear))
             } else {
                 linear
             },
@@ -615,8 +733,14 @@ impl SfntFace {
             None => {
                 let height = div_fix(cbox.y_max - cbox.y_min, self.y_scale);
                 let adv = match &self.os2 {
-                    Some(os2) if os2.version != 0xffff => os2.s_typo_ascender as i64 - os2.s_typo_descender as i64,
-                    _ => self.hhea.as_ref().map(|h| h.ascender as i64 - h.descender as i64).unwrap_or(0),
+                    Some(os2) if os2.version != 0xffff => {
+                        os2.s_typo_ascender as i64 - os2.s_typo_descender as i64
+                    }
+                    _ => self
+                        .hhea
+                        .as_ref()
+                        .map(|h| h.ascender as i64 - h.descender as i64)
+                        .unwrap_or(0),
                 };
                 ((adv - height) / 2, adv)
             }
@@ -628,7 +752,10 @@ impl SfntFace {
         if hinted {
             grid_fit_metrics(&mut m, flags.vertical_layout);
         }
-        Ok(LoadedGlyph { metrics: m, image: GlyphImage::Outline(outline) })
+        Ok(LoadedGlyph {
+            metrics: m,
+            image: GlyphImage::Outline(outline),
+        })
     }
 }
 
@@ -660,6 +787,10 @@ fn grid_fit_metrics(m: &mut GlyphMetrics, vertical: bool) {
 /* ------------------------------------------------------------------ */
 /* either kind of face                                                 */
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per loaded font; boxing buys nothing"
+)]
 pub enum Face {
     Sfnt(SfntFace),
     Fnt(FntFace),
@@ -720,7 +851,7 @@ impl Face {
         }
     }
 
-    pub fn load_glyph(&self, glyph: u32, flags: LoadFlags) -> Result<LoadedGlyph, ()> {
+    pub(crate) fn load_glyph(&self, glyph: u32, flags: LoadFlags) -> Result<LoadedGlyph, ()> {
         match self {
             Face::Sfnt(f) => f.load_glyph(glyph, flags),
             Face::Fnt(f) => f.load_glyph(glyph),
@@ -744,7 +875,11 @@ impl Face {
         let Face::Sfnt(f) = self else { return };
         let regular = [Encoding::Unicode, Encoding::AppleRoman, Encoding::MsSymbol];
         let symbol = [Encoding::MsSymbol, Encoding::Unicode, Encoding::AppleRoman];
-        let order = if charset == crate::consts::SYMBOL_CHARSET as u32 { symbol } else { regular };
+        let order = if charset == crate::consts::SYMBOL_CHARSET as u32 {
+            symbol
+        } else {
+            regular
+        };
         for enc in order {
             if f.select_charmap(enc) {
                 break;
