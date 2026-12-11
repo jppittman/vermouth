@@ -1,0 +1,100 @@
+# One-off measurement for the CI design (ci-design phase 1, step 1):
+# build with X11, run the whole Wine suite three times with the Rust font
+# backend and once with the C FreeType backend, no retries, no ignore list.
+# The results size the real gate: timings, intermittent trials, disk use.
+name: ci-measure
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/project-thread-zs3wpo]
+    paths: [.github/workflows/ci-measure.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends $(cat ci/build/deps-linux.txt)
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ github.sha }}
+          restore-keys: ccache-linux-
+      - name: Build
+        run: |
+          rustup show active-toolchain
+          df -h .
+          time ci/build/linux.sh
+          ccache -s
+          du -sh .
+      - name: Pack runnable tree
+        run: |
+          tar --exclude='*.o' --exclude='*.a' --exclude=.git --exclude='./libs/vermouth-font/target' \
+              -cf - . | zstd -T0 -3 -o /tmp/tree.tar.zst
+          ls -lh /tmp/tree.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tree
+          path: /tmp/tree.tar.zst
+          retention-days: 7
+          compression-level: 0
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [rust-1, rust-2, rust-3, freetype]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends $(cat ci/build/deps-linux.txt)
+      - uses: actions/download-artifact@v4
+        with: { name: tree, path: /tmp }
+      - name: Unpack tree
+        run: mkdir -p "$RUNNER_TEMP/tree" && zstd -dc /tmp/tree.tar.zst | tar -xf - -C "$RUNNER_TEMP/tree" && rm /tmp/tree.tar.zst
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-nextest }
+      - name: Start X and audio
+        run: ci/build/xorg-dummy.sh
+      - name: Run Wine suite
+        working-directory: ci/winetest-runner
+        env:
+          WINETEST_TREE: ${{ runner.temp }}/tree
+          WINETEST_KNOWN_FAILURES: /dev/null
+          WINETEST_DISPLAY: ":0"
+        run: |
+          if [ "${{ matrix.run }}" = freetype ]; then export WINETEST_ENV_WINE_FONT_BACKEND=freetype; fi
+          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+          start=$(date +%s)
+          cargo nextest run --profile measure --test wine --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/nextest.log" | grep -E '^\s+(FAIL|TIMEOUT|SIGSEGV|SIGABRT|Summary)|^\s+Starting' || true
+          echo "wall: $(( $(date +%s) - start ))s"
+          df -h "$RUNNER_TEMP"
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp "$RUNNER_TEMP/nextest.log" out/ || true
+          cp ci/winetest-runner/target/nextest/measure/junit.xml out/ || true
+          tar -C ci/winetest-runner/target/tmp/winetest -czf out/logs.tgz logs || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.run }}
+          path: out
