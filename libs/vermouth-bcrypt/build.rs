@@ -11,7 +11,9 @@ use std::path::PathBuf;
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let default_src = manifest.join("../..");
-    let srcdir = env::var("WINE_SRCDIR").map(PathBuf::from).unwrap_or(default_src);
+    let srcdir = env::var("WINE_SRCDIR")
+        .map(PathBuf::from)
+        .unwrap_or(default_src);
     let builddir = env::var("WINE_BUILDDIR").map(PathBuf::from).ok();
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -19,7 +21,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WINE_SRCDIR");
     println!("cargo:rerun-if-env-changed=WINE_BUILDDIR");
     println!("cargo:rerun-if-changed=src/wine.h");
-    for h in ["dlls/bcrypt/bcrypt_internal.h", "include/bcrypt.h", "include/wincrypt.h"] {
+    for h in [
+        "dlls/bcrypt/bcrypt_internal.h",
+        "include/bcrypt.h",
+        "include/wincrypt.h",
+    ] {
         println!("cargo:rerun-if-changed={}", srcdir.join(h).display());
     }
 
@@ -45,7 +51,9 @@ fn main() {
         .allowlist_type("key")
         .allowlist_type("key_(symmetric|asymmetric)_.*_params")
         .allowlist_type("(alg_id|chain_mode|ecc_curve_id)")
-        .allowlist_type("_?BCRYPT_(RSAKEY_BLOB|ECCKEY_BLOB|DSA_KEY_BLOB|DH_KEY_BLOB|DH_PARAMETER_HEADER)")
+        .allowlist_type(
+            "_?BCRYPT_(RSAKEY_BLOB|ECCKEY_BLOB|DSA_KEY_BLOB|DH_KEY_BLOB|DH_PARAMETER_HEADER)",
+        )
         .allowlist_type("_?BCRYPT_(PKCS1|PSS|OAEP)_PADDING_INFO")
         .allowlist_type("_?(BLOBHEADER|PUBLICKEYSTRUC|DSSPUBKEY|DSSSEED)")
         .allowlist_var("KEY_(FLAG|EXPORT_FLAG|IMPORT_FLAG)_.*")
@@ -59,5 +67,7 @@ fn main() {
         .generate()
         .expect("failed to generate Wine bindings");
 
-    bindings.write_to_file(out.join("wine.rs")).expect("failed to write Wine bindings");
+    bindings
+        .write_to_file(out.join("wine.rs"))
+        .expect("failed to write Wine bindings");
 }

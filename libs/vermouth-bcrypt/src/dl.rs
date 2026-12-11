@@ -98,7 +98,12 @@ impl DsaPriv {
     }
 
     pub fn public(&self) -> DsaPub {
-        DsaPub { p: self.p.clone(), q: self.q.clone(), g: self.g.clone(), y: self.y.clone() }
+        DsaPub {
+            p: self.p.clone(),
+            q: self.q.clone(),
+            g: self.g.clone(),
+            y: self.y.clone(),
+        }
     }
 
     pub fn sign(&self, hash: &[u8]) -> Result<(BigUint, BigUint)> {
@@ -123,7 +128,9 @@ impl DsaPub {
         if r.is_zero() || s.is_zero() || r >= &self.q || s >= &self.q || self.p.is_zero() {
             return false;
         }
-        let Some(w) = invert(s, &self.q) else { return false };
+        let Some(w) = invert(s, &self.q) else {
+            return false;
+        };
         let z = hash_to_int(hash, &self.q);
         let u1 = (z * &w) % &self.q;
         let u2 = (r * &w) % &self.q;
@@ -180,7 +187,10 @@ impl DhPriv {
     }
 
     pub fn public(&self) -> DhPub {
-        DhPub { params: self.params.clone(), y: self.y.clone() }
+        DhPub {
+            params: self.params.clone(),
+            y: self.y.clone(),
+        }
     }
 
     /// Raw shared secret y_peer^x mod p, rejecting degenerate peer values.
@@ -215,6 +225,9 @@ mod tests {
         let params = DhParams::generate(512).unwrap();
         let a = DhPriv::generate(params.clone()).unwrap();
         let b = DhPriv::generate(params).unwrap();
-        assert_eq!(a.derive(&b.public()).unwrap(), b.derive(&a.public()).unwrap());
+        assert_eq!(
+            a.derive(&b.public()).unwrap(),
+            b.derive(&a.public()).unwrap()
+        );
     }
 }

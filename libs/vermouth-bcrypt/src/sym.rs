@@ -6,8 +6,8 @@
 //! block), and is dropped on vector reset. GCM gets its AAD, then the whole
 //! message in one call, then the tag.
 
-use aes::{Aes128, Aes192, Aes256};
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes192, Aes256};
 use des::TdesEde3;
 use ghash::GHash;
 use ghash::universal_hash::UniversalHash;
@@ -63,7 +63,14 @@ enum Mode {
     Cbc { iv: Vec<u8> },
     /// AES-CFB8, as GnuTLS implements BCRYPT_CHAIN_MODE_CFB.
     Cfb8 { reg: Vec<u8> },
-    Gcm { j0: [u8; 16], counter: u32, ghash: GHash, aad_len: u64, text_len: u64, tag: Option<[u8; 16]> },
+    Gcm {
+        j0: [u8; 16],
+        counter: u32,
+        ghash: GHash,
+        aad_len: u64,
+        text_len: u64,
+        tag: Option<[u8; 16]>,
+    },
 }
 
 pub struct Cipher {
@@ -85,9 +92,12 @@ impl Cipher {
         use chain_mode::*;
         let (block, kind) = match alg {
             alg_id::ALG_ID_3DES => match mode {
-                CHAIN_MODE_CBC if secret.len() == 24 => {
-                    (Block::Tdes(TdesEde3::new_from_slice(secret).map_err(|_| STATUS_INTERNAL_ERROR)?), Kind::Cbc)
-                }
+                CHAIN_MODE_CBC if secret.len() == 24 => (
+                    Block::Tdes(
+                        TdesEde3::new_from_slice(secret).map_err(|_| STATUS_INTERNAL_ERROR)?,
+                    ),
+                    Kind::Cbc,
+                ),
                 CHAIN_MODE_CBC => return Err(STATUS_INTERNAL_ERROR),
                 _ => return Err(STATUS_NOT_SUPPORTED),
             },
@@ -111,7 +121,11 @@ impl Cipher {
                     Some(_) => return Err(STATUS_INTERNAL_ERROR),
                     None => vec![0; bs],
                 };
-                if kind == Kind::Cbc { Mode::Cbc { iv } } else { Mode::Cfb8 { reg: iv } }
+                if kind == Kind::Cbc {
+                    Mode::Cbc { iv }
+                } else {
+                    Mode::Cfb8 { reg: iv }
+                }
             }
             Kind::Gcm => {
                 // GnuTLS only accepts the standard 96-bit GCM nonce.
@@ -139,7 +153,12 @@ impl Cipher {
 
     pub fn add_auth(&mut self, aad: &[u8]) -> Result<()> {
         match &mut self.mode {
-            Mode::Gcm { ghash, aad_len, text_len: 0, .. } => {
+            Mode::Gcm {
+                ghash,
+                aad_len,
+                text_len: 0,
+                ..
+            } => {
                 ghash.update_padded(aad);
                 *aad_len += aad.len() as u64;
                 Ok(())
@@ -164,7 +183,7 @@ impl Cipher {
         let bs = self.block.size();
         match &mut self.mode {
             Mode::Cbc { iv } => {
-                if input.len() % bs != 0 {
+                if !input.len().is_multiple_of(bs) {
                     return Err(STATUS_INTERNAL_ERROR);
                 }
                 for (src, dst) in input.chunks(bs).zip(output.chunks_mut(bs)) {
@@ -195,7 +214,14 @@ impl Cipher {
                     reg[bs - 1] = feedback;
                 }
             }
-            Mode::Gcm { j0, counter, ghash, text_len, tag, .. } => {
+            Mode::Gcm {
+                j0,
+                counter,
+                ghash,
+                text_len,
+                tag,
+                ..
+            } => {
                 if tag.is_some() {
                     return Err(STATUS_INTERNAL_ERROR);
                 }
@@ -223,7 +249,15 @@ impl Cipher {
     /// The GCM tag, truncated to `out.len()` (bcrypt allows 12 to 16 bytes).
     pub fn tag(&mut self, out: &mut [u8]) -> Result<()> {
         let block = &self.block;
-        let Mode::Gcm { j0, ghash, aad_len, text_len, tag, .. } = &mut self.mode else {
+        let Mode::Gcm {
+            j0,
+            ghash,
+            aad_len,
+            text_len,
+            tag,
+            ..
+        } = &mut self.mode
+        else {
             return Err(STATUS_INTERNAL_ERROR);
         };
         let t = match tag {
@@ -258,7 +292,10 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -267,13 +304,25 @@ mod tests {
         let iv = hex("000102030405060708090a0b0c0d0e0f");
         let pt = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
         let ct = hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2");
-        let mut c = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_CBC, &key, Some(&iv)).unwrap();
+        let mut c = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_CBC,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         let mut out = vec![0; 32];
         // bcrypt feeds one block per call; chaining must carry across calls.
         c.encrypt(&pt[..16], &mut out[..16]).unwrap();
         c.encrypt(&pt[16..], &mut out[16..]).unwrap();
         assert_eq!(out, ct);
-        let mut d = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_CBC, &key, Some(&iv)).unwrap();
+        let mut d = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_CBC,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         let mut back = vec![0; 32];
         d.decrypt(&ct, &mut back).unwrap();
         assert_eq!(back, pt);
@@ -285,11 +334,23 @@ mod tests {
         let iv = hex("000102030405060708090a0b0c0d0e0f");
         let pt = hex("6bc1bee22e409f96e93d7e117393172aae2d");
         let ct = hex("3b79424c9c0dd436bace9e0ed4586a4f32b9");
-        let mut c = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_CFB, &key, Some(&iv)).unwrap();
+        let mut c = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_CFB,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         let mut out = vec![0; pt.len()];
         c.encrypt(&pt, &mut out).unwrap();
         assert_eq!(out, ct);
-        let mut d = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_CFB, &key, Some(&iv)).unwrap();
+        let mut d = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_CFB,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         let mut back = vec![0; pt.len()];
         d.decrypt(&ct, &mut back).unwrap();
         assert_eq!(back, pt);
@@ -300,11 +361,21 @@ mod tests {
         // McGrew & Viega GCM spec, test case 4.
         let key = hex("feffe9928665731c6d6a8f9467308308");
         let iv = hex("cafebabefacedbaddecaf888");
-        let pt = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        let pt = hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
         let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
-        let ct = hex("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091");
+        let ct = hex(
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+        );
         let tag = hex("5bc94fbc3221a5db94fae95ae7121a47");
-        let mut c = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_GCM, &key, Some(&iv)).unwrap();
+        let mut c = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_GCM,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         c.add_auth(&aad).unwrap();
         let mut out = vec![0; pt.len()];
         c.encrypt(&pt, &mut out).unwrap();
@@ -313,7 +384,13 @@ mod tests {
         c.tag(&mut t).unwrap();
         assert_eq!(t.to_vec(), tag);
 
-        let mut d = Cipher::new(alg_id::ALG_ID_AES, chain_mode::CHAIN_MODE_GCM, &key, Some(&iv)).unwrap();
+        let mut d = Cipher::new(
+            alg_id::ALG_ID_AES,
+            chain_mode::CHAIN_MODE_GCM,
+            &key,
+            Some(&iv),
+        )
+        .unwrap();
         d.add_auth(&aad).unwrap();
         let mut back = vec![0; ct.len()];
         d.decrypt(&ct, &mut back).unwrap();
@@ -326,11 +403,13 @@ mod tests {
     #[test]
     fn tdes_cbc_roundtrip_and_unsupported_modes() {
         let key = hex("0123456789abcdef23456789abcdef01456789abcdef0123");
-        let mut c = Cipher::new(alg_id::ALG_ID_3DES, chain_mode::CHAIN_MODE_CBC, &key, None).unwrap();
+        let mut c =
+            Cipher::new(alg_id::ALG_ID_3DES, chain_mode::CHAIN_MODE_CBC, &key, None).unwrap();
         let pt = *b"8 bytes!16 bytes";
         let mut ct = [0u8; 16];
         c.encrypt(&pt, &mut ct).unwrap();
-        let mut d = Cipher::new(alg_id::ALG_ID_3DES, chain_mode::CHAIN_MODE_CBC, &key, None).unwrap();
+        let mut d =
+            Cipher::new(alg_id::ALG_ID_3DES, chain_mode::CHAIN_MODE_CBC, &key, None).unwrap();
         let mut back = [0u8; 16];
         d.decrypt(&ct, &mut back).unwrap();
         assert_eq!(back, pt);

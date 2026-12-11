@@ -1,7 +1,9 @@
 //! NIST P-256/P-384/P-521 ECDSA and ECDH on the RustCrypto curve crates.
 //!
 //! Keys are kept as fixed-size big-endian coordinates, like the CNG blobs,
-//! and turned into curve objects per operation.
+//! and turned into curve objects per operation. Prehashes go to the curve
+//! crates unpadded: they take the leftmost bits of the order size, and
+//! left-padding would shift a short hash on P-521 (521 bits in 66 bytes).
 
 use ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 
@@ -52,25 +54,21 @@ fn sec1(x: &[u8], y: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The prehash as the curve crates expect it: shorter hashes are
-/// left-padded so their integer value is kept (as GnuTLS/nettle do),
-/// longer ones are truncated to the leftmost bits by the crate.
-fn prehash(curve: Curve, hash: &[u8]) -> Vec<u8> {
-    let n = curve.size();
-    if hash.len() >= n {
-        return hash.to_vec();
-    }
-    let mut v = vec![0u8; n - hash.len()];
-    v.extend_from_slice(hash);
-    v
-}
-
 macro_rules! per_curve {
     ($curve:expr, $c:ident => $body:expr) => {
         match $curve {
-            Curve::P256 => { use p256 as $c; $body }
-            Curve::P384 => { use p384 as $c; $body }
-            Curve::P521 => { use p521 as $c; $body }
+            Curve::P256 => {
+                use p256 as $c;
+                $body
+            }
+            Curve::P384 => {
+                use p384 as $c;
+                $body
+            }
+            Curve::P521 => {
+                use p521 as $c;
+                $body
+            }
         }
     };
 }
@@ -92,7 +90,6 @@ impl EccPub {
         let (Some(r), Some(s)) = (to_fixed(&from_be(r), n), to_fixed(&from_be(s), n)) else {
             return false;
         };
-        let z = prehash(self.curve, hash);
         let point = sec1(&self.x, &self.y);
         per_curve!(self.curve, c => {
             let Ok(vk) = c::ecdsa::VerifyingKey::from_sec1_bytes(&point) else { return false };
@@ -102,7 +99,7 @@ impl EccPub {
             ) else {
                 return false;
             };
-            vk.verify_prehash(&z, &sig).is_ok()
+            vk.verify_prehash(hash, &sig).is_ok()
         })
     }
 }
@@ -128,7 +125,12 @@ impl EccPriv {
             sk.verifying_key().to_sec1_point(false).as_bytes().to_vec()
         });
         let n = curve.size();
-        Ok(EccPriv { curve, x: point[1..1 + n].to_vec(), y: point[1 + n..].to_vec(), d: d.to_vec() })
+        Ok(EccPriv {
+            curve,
+            x: point[1..1 + n].to_vec(),
+            y: point[1 + n..].to_vec(),
+            d: d.to_vec(),
+        })
     }
 
     /// Import x, y, d as given (the public point is kept, not recomputed),
@@ -139,19 +141,27 @@ impl EccPriv {
         per_curve!(curve, c => {
             c::ecdsa::SigningKey::from_slice(&d).map_err(|_| STATUS_INTERNAL_ERROR)?;
         });
-        Ok(EccPriv { curve, x: public.x, y: public.y, d })
+        Ok(EccPriv {
+            curve,
+            x: public.x,
+            y: public.y,
+            d,
+        })
     }
 
     pub fn public(&self) -> EccPub {
-        EccPub { curve: self.curve, x: self.x.clone(), y: self.y.clone() }
+        EccPub {
+            curve: self.curve,
+            x: self.x.clone(),
+            y: self.y.clone(),
+        }
     }
 
     /// Signature as fixed-size r||s.
     pub fn sign(&self, hash: &[u8]) -> Result<Vec<u8>> {
-        let z = prehash(self.curve, hash);
         per_curve!(self.curve, c => {
             let sk = c::ecdsa::SigningKey::from_slice(&self.d).map_err(|_| STATUS_INTERNAL_ERROR)?;
-            let sig: c::ecdsa::Signature = sk.sign_prehash(&z).map_err(|_| STATUS_INTERNAL_ERROR)?;
+            let sig: c::ecdsa::Signature = sk.sign_prehash(hash).map_err(|_| STATUS_INTERNAL_ERROR)?;
             Ok(sig.to_bytes().to_vec())
         })
     }
@@ -196,7 +206,10 @@ mod tests {
         for curve in [Curve::P256, Curve::P384, Curve::P521] {
             let a = EccPriv::generate(curve).unwrap();
             let b = EccPriv::generate(curve).unwrap();
-            assert_eq!(a.derive(&b.public()).unwrap(), b.derive(&a.public()).unwrap());
+            assert_eq!(
+                a.derive(&b.public()).unwrap(),
+                b.derive(&a.public()).unwrap()
+            );
         }
     }
 
