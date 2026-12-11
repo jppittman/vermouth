@@ -56,19 +56,26 @@ fn le16(d: &[u8], o: usize) -> Option<u16> {
     d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 fn le32(d: &[u8], o: usize) -> Option<u32> {
-    d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    d.get(o..o + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// The FONT resources of a .fon, or the whole file for a bare .fnt.
 fn font_resources(data: &'static [u8]) -> Vec<&'static [u8]> {
     if le16(data, 0) == Some(0x5a4d) {
         let mut out = Vec::new();
-        let Some(ne) = le32(data, 0x3c).map(|v| v as usize) else { return out };
+        let Some(ne) = le32(data, 0x3c).map(|v| v as usize) else {
+            return out;
+        };
         if le16(data, ne) != Some(0x454e) {
             return out; /* PE .fon files are not supported */
         }
-        let Some(rsrc) = le16(data, ne + 0x24).map(|v| ne + v as usize) else { return out };
-        let Some(shift) = le16(data, rsrc) else { return out };
+        let Some(rsrc) = le16(data, ne + 0x24).map(|v| ne + v as usize) else {
+            return out;
+        };
+        let Some(shift) = le16(data, rsrc) else {
+            return out;
+        };
         let mut p = rsrc + 2;
         while let Some(type_id) = le16(data, p) {
             if type_id == 0 {
@@ -79,7 +86,9 @@ fn font_resources(data: &'static [u8]) -> Vec<&'static [u8]> {
             for i in 0..count {
                 let e = p + i * 12;
                 if type_id == 0x8008 {
-                    let (Some(off), Some(len)) = (le16(data, e), le16(data, e + 2)) else { break };
+                    let (Some(off), Some(len)) = (le16(data, e), le16(data, e + 2)) else {
+                        break;
+                    };
                     let (off, len) = ((off as usize) << shift, (len as usize) << shift);
                     if let Some(res) = data.get(off..(off + len).min(data.len())) {
                         out.push(res);
@@ -146,8 +155,16 @@ impl FntFace {
         .to_string();
 
         /* winfnt.c: the nominal size, corrected when it disagrees with the pixel height */
-        let x_res = if h.horizontal_resolution != 0 { h.horizontal_resolution } else { 72 } as i64;
-        let y_res = if h.vertical_resolution != 0 { h.vertical_resolution } else { 72 } as i64;
+        let x_res = if h.horizontal_resolution != 0 {
+            h.horizontal_resolution
+        } else {
+            72
+        } as i64;
+        let y_res = if h.vertical_resolution != 0 {
+            h.vertical_resolution
+        } else {
+            72
+        } as i64;
         let mut size = BitmapSize {
             height: (h.pixel_height + h.external_leading) as i16,
             width: h.avg_width as i16,
@@ -161,7 +178,14 @@ impl FntFace {
         }
         size.x_ppem = pix_round(mul_div(size.size, x_res, 72));
 
-        Some(FntFace { data: res, header: h, num_faces: resources.len() as u32, family_name, style_name, size })
+        Some(FntFace {
+            data: res,
+            header: h,
+            num_faces: resources.len() as u32,
+            family_name,
+            style_name,
+            size,
+        })
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -189,19 +213,33 @@ impl FntFace {
     /// Every (char code, glyph), ascending, like FT_Get_First_Char/Next_Char.
     pub fn char_map_entries(&self) -> Vec<(u32, u32)> {
         let first = self.header.first_char as u32;
-        (first..=self.header.last_char as u32).map(|c| (c, c - first + 1)).collect()
+        (first..=self.header.last_char as u32)
+            .map(|c| (c, c - first + 1))
+            .collect()
     }
 
-    pub fn load_glyph(&self, glyph: u32) -> Result<LoadedGlyph, ()> {
-        let index = if glyph > 0 { glyph - 1 } else { self.header.default_char as u32 };
+    pub(crate) fn load_glyph(&self, glyph: u32) -> Result<LoadedGlyph, ()> {
+        let index = if glyph > 0 {
+            glyph - 1
+        } else {
+            self.header.default_char as u32
+        };
         if index >= self.num_glyphs() {
             return Err(());
         }
         let v3 = self.header.version == 0x300;
-        let (table, entry) = if v3 { (148usize, 6usize) } else { (118usize, 4usize) };
+        let (table, entry) = if v3 {
+            (148usize, 6usize)
+        } else {
+            (118usize, 4usize)
+        };
         let e = table + index as usize * entry;
         let width = le16(self.data, e).ok_or(())? as usize;
-        let offset = if v3 { le32(self.data, e + 2).ok_or(())? as usize } else { le16(self.data, e + 2).ok_or(())? as usize };
+        let offset = if v3 {
+            le32(self.data, e + 2).ok_or(())? as usize
+        } else {
+            le16(self.data, e + 2).ok_or(())? as usize
+        };
         let rows = self.header.pixel_height as usize;
         let pitch = width.div_ceil(8);
         let src = self.data.get(offset..offset + pitch * rows).ok_or(())?;
@@ -231,7 +269,15 @@ impl FntFace {
         metrics.vert_bearing_x = metrics.hori_bearing_x - metrics.hori_advance / 2;
         metrics.vert_bearing_y = (advance - height) / 2;
         metrics.vert_advance = advance;
-        Ok(LoadedGlyph { metrics, image: GlyphImage::Bitmap { width, rows, pitch, buffer } })
+        Ok(LoadedGlyph {
+            metrics,
+            image: GlyphImage::Bitmap {
+                width,
+                rows,
+                pitch,
+                buffer,
+            },
+        })
     }
 }
 
@@ -284,7 +330,15 @@ mod tests {
     fn converts_columns_to_rows() {
         let f = FntFace::open(tiny_fnt(), 0).unwrap();
         let g = f.load_glyph(1).unwrap();
-        let GlyphImage::Bitmap { width, rows, pitch, buffer } = g.image else { panic!() };
+        let GlyphImage::Bitmap {
+            width,
+            rows,
+            pitch,
+            buffer,
+        } = g.image
+        else {
+            panic!()
+        };
         assert_eq!((width, rows, pitch), (9, 2, 2));
         assert_eq!(buffer, vec![0xff, 0x80, 0x00, 0x00]);
         assert_eq!(g.metrics.hori_advance, 9 << 6);

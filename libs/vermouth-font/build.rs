@@ -14,7 +14,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WINE_SRCDIR");
     println!("cargo:rerun-if-env-changed=WINE_BUILDDIR");
     println!("cargo:rerun-if-changed=src/wine.h");
-    for h in ["dlls/win32u/ntgdi_private.h", "dlls/win32u/win32u_private.h", "include/wingdi.h"] {
+    for h in [
+        "dlls/win32u/ntgdi_private.h",
+        "dlls/win32u/win32u_private.h",
+        "include/wingdi.h",
+    ] {
         println!("cargo:rerun-if-changed={}", srcdir.join(h).display());
     }
 
@@ -48,5 +52,7 @@ fn main() {
         .expect("failed to generate Wine bindings");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("wine.rs");
-    bindings.write_to_file(out).expect("failed to write Wine bindings");
+    bindings
+        .write_to_file(out)
+        .expect("failed to write Wine bindings");
 }

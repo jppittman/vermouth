@@ -86,7 +86,11 @@ fn fill_span(line: &mut [u8], width: usize, start: f32, end: f32) {
 /// rows of `width` (vertical). The outline is positioned in the destination
 /// frame (its box starts at the origin of the padded bitmap).
 pub fn render_lcd(outline: &Outline, width: usize, height: usize, horizontal: bool) -> Vec<u8> {
-    let (w, h) = if horizontal { (width * 3, height) } else { (width, height * 3) };
+    let (w, h) = if horizontal {
+        (width * 3, height)
+    } else {
+        (width, height * 3)
+    };
     let mut cov = vec![0u8; w * h];
     let (sx, sy) = if horizontal { (3.0, 1.0) } else { (1.0, 3.0) };
     render_gray_scaled(outline, 0, 0, sx, sy, w, h, w, &mut cov);
@@ -106,7 +110,11 @@ fn lcd_filter(cov: &mut [u8], w: usize, h: usize, horizontal: bool) {
         }
     };
     let src = cov.to_vec();
-    let (lines, n, stride, line_step) = if horizontal { (h, w, 1, w) } else { (w, h, w, 1) };
+    let (lines, n, stride, line_step) = if horizontal {
+        (h, w, 1, w)
+    } else {
+        (w, h, w, 1)
+    };
     for line in 0..lines {
         let base = line * line_step;
         for i in 0..n {
@@ -156,7 +164,8 @@ fn flatten(cmds: &[Command]) -> Vec<(Point, Point)> {
                 for i in 1..=n {
                     let t = i as f32 / n as f32;
                     let mt = 1.0 - t;
-                    let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+                    let (a, b, c, d) =
+                        (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
                     let q = Point::new(
                         a * p0.x + b * c1.x + c * c2.x + d * p.x,
                         a * p0.y + b * c1.y + c * c2.y + d * p.y,
@@ -188,7 +197,12 @@ mod tests {
 
     fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Outline {
         Outline {
-            points: vec![Vector::new(x0, y0), Vector::new(x0, y1), Vector::new(x1, y1), Vector::new(x1, y0)],
+            points: vec![
+                Vector::new(x0, y0),
+                Vector::new(x0, y1),
+                Vector::new(x1, y1),
+                Vector::new(x1, y0),
+            ],
             tags: vec![TAG_ON; 4],
             contours: vec![3],
         }

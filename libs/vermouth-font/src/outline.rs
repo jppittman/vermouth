@@ -35,8 +35,15 @@ impl Outline {
     /// FT_Outline_Get_CBox: the box around every point, control points included.
     pub fn cbox(&self) -> BBox {
         let mut it = self.points.iter();
-        let Some(first) = it.next() else { return BBox::default() };
-        let mut b = BBox { x_min: first.x, y_min: first.y, x_max: first.x, y_max: first.y };
+        let Some(first) = it.next() else {
+            return BBox::default();
+        };
+        let mut b = BBox {
+            x_min: first.x,
+            y_min: first.y,
+            x_max: first.x,
+            y_max: first.y,
+        };
         for p in it {
             b.x_min = b.x_min.min(p.x);
             b.x_max = b.x_max.max(p.x);
@@ -174,7 +181,8 @@ impl Outline {
     /// FT_Outline_Decompose does (implied on-curve points between conics).
     pub fn to_zeno(&self, dx: Pos, dy: Pos, sx: f32, sy: f32) -> Vec<zeno::Command> {
         use zeno::{Command, Point};
-        let pt = |v: Vector| Point::new((v.x + dx) as f32 / 64.0 * sx, (v.y + dy) as f32 / 64.0 * sy);
+        let pt =
+            |v: Vector| Point::new((v.x + dx) as f32 / 64.0 * sx, (v.y + dy) as f32 / 64.0 * sy);
         let mid = |a: Vector, b: Vector| Vector::new((a.x + b.x) / 2, (a.y + b.y) / 2);
         let mut cmds = Vec::new();
         let mut first = 0usize;
@@ -217,7 +225,7 @@ impl Outline {
                         mid(c, p(i + 1))
                     };
                     cmds.push(Command::QuadTo(pt(c), pt(to)));
-                    i += if i + 1 <= end && on(i + 1) { 2 } else { 1 };
+                    i += if i < end && on(i + 1) { 2 } else { 1 };
                 }
             }
             cmds.push(Command::Close);
@@ -264,7 +272,10 @@ impl OutlineBuilder {
         let o = &mut self.outline;
         let s = self.contour_start;
         /* the pen closes back onto the start point; FreeType does not store it twice */
-        if o.points.len() > s + 1 && o.points.last() == Some(&o.points[s]) && *o.tags.last().unwrap() & TAG_ON != 0 {
+        if o.points.len() > s + 1
+            && o.points.last() == Some(&o.points[s])
+            && *o.tags.last().unwrap() & TAG_ON != 0
+        {
             o.points.pop();
             o.tags.pop();
         }
@@ -400,7 +411,11 @@ pub fn native_outline(outline: &Outline, buf: Option<&mut [u8]>) -> usize {
         let at = w.begin_polygon(outline.points[point]);
         point += 1;
         while point <= last {
-            let kind = if outline.is_on(point) { TT_PRIM_LINE } else { TT_PRIM_QSPLINE };
+            let kind = if outline.is_on(point) {
+                TT_PRIM_LINE
+            } else {
+                TT_PRIM_QSPLINE
+            };
             let mut pts = Vec::new();
             loop {
                 pts.push(outline.points[point]);
@@ -431,7 +446,11 @@ pub fn bezier_outline(outline: &Outline, buf: Option<&mut [u8]>) -> usize {
         let at = w.begin_polygon(outline.points[point]);
         point += 1;
         while point <= last {
-            let kind = if outline.is_on(point) { TT_PRIM_LINE } else { TT_PRIM_CSPLINE };
+            let kind = if outline.is_on(point) {
+                TT_PRIM_LINE
+            } else {
+                TT_PRIM_CSPLINE
+            };
             let mut pts = Vec::new();
             loop {
                 if kind == TT_PRIM_LINE {
@@ -488,7 +507,12 @@ mod tests {
     fn square() -> Outline {
         /* clockwise (TrueType) 10px square */
         Outline {
-            points: vec![Vector::new(0, 0), Vector::new(0, 640), Vector::new(640, 640), Vector::new(640, 0)],
+            points: vec![
+                Vector::new(0, 0),
+                Vector::new(0, 640),
+                Vector::new(640, 640),
+                Vector::new(640, 0),
+            ],
             tags: vec![TAG_ON; 4],
             contours: vec![3],
         }
@@ -497,7 +521,15 @@ mod tests {
     #[test]
     fn cbox_and_orientation() {
         let o = square();
-        assert_eq!(o.cbox(), BBox { x_min: 0, y_min: 0, x_max: 640, y_max: 640 });
+        assert_eq!(
+            o.cbox(),
+            BBox {
+                x_min: 0,
+                y_min: 0,
+                x_max: 640,
+                y_max: 640
+            }
+        );
         assert_eq!(o.orientation(), 1);
     }
 
