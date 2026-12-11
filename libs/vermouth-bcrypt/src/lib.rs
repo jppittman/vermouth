@@ -36,6 +36,12 @@ fn guard(f: impl FnOnce() -> Result<()>) -> NTSTATUS {
 
 macro_rules! entry {
     ($name:ident, |$args:ident| $body:expr) => {
+        /// A bcrypt unix-call entry point (see dlls/bcrypt/unixlib.c).
+        ///
+        /// # Safety
+        ///
+        /// `args` must point to the parameter struct bcrypt_internal.h
+        /// defines for this call, with valid key and buffer pointers.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name($args: *mut c_void) -> NTSTATUS {
             #[allow(unused_unsafe)]
@@ -46,11 +52,19 @@ macro_rules! entry {
 
 /// A byte slice from a C pointer and length; NULL or zero length is empty.
 unsafe fn slice<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    if p.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, len) } }
+    if p.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, len) }
+    }
 }
 
 unsafe fn slice_mut<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
-    if p.is_null() || len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(p, len) } }
+    if p.is_null() || len == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(p, len) }
+    }
 }
 
 /// A NUL-terminated UTF-16 string, or None for NULL.
@@ -99,7 +113,10 @@ unsafe fn cipher<'a>(key: *mut key) -> Result<&'a mut sym::Cipher> {
             let s = &(*key).u.s;
             let secret = slice(s.secret, s.secret_len as usize);
             let iv = (!s.vector.is_null()).then(|| slice(s.vector, s.vector_len as usize));
-            set_state(key, Box::new(sym::Cipher::new((*key).alg_id, s.mode, secret, iv)?));
+            set_state(
+                key,
+                Box::new(sym::Cipher::new((*key).alg_id, s.mode, secret, iv)?),
+            );
         }
         Ok(state::<sym::Cipher>(key).unwrap())
     }
@@ -123,12 +140,18 @@ entry!(vermouth_bcrypt_key_symmetric_set_auth_data, |args| {
 
 entry!(vermouth_bcrypt_key_symmetric_encrypt, |args| {
     let p = &*(args as *const sys::key_symmetric_encrypt_params);
-    cipher(p.key)?.encrypt(slice(p.input, p.input_len as usize), slice_mut(p.output, p.output_len as usize))
+    cipher(p.key)?.encrypt(
+        slice(p.input, p.input_len as usize),
+        slice_mut(p.output, p.output_len as usize),
+    )
 });
 
 entry!(vermouth_bcrypt_key_symmetric_decrypt, |args| {
     let p = &*(args as *const sys::key_symmetric_decrypt_params);
-    cipher(p.key)?.decrypt(slice(p.input, p.input_len as usize), slice_mut(p.output, p.output_len as usize))
+    cipher(p.key)?.decrypt(
+        slice(p.input, p.input_len as usize),
+        slice_mut(p.output, p.output_len as usize),
+    )
 });
 
 entry!(vermouth_bcrypt_key_symmetric_get_tag, |args| {
@@ -147,8 +170,18 @@ unsafe fn info(key: *mut key) -> asym::KeyInfo {
     unsafe {
         let a = &(*key).u.a;
         let mut dss_seed = [0u8; 24];
-        ptr::copy_nonoverlapping(&a.dss_seed as *const _ as *const u8, dss_seed.as_mut_ptr(), 24);
-        asym::KeyInfo { alg: (*key).alg_id, bitlen: a.bitlen, curve_id: a.curve_id, flags: a.flags, dss_seed }
+        ptr::copy_nonoverlapping(
+            &a.dss_seed as *const _ as *const u8,
+            dss_seed.as_mut_ptr(),
+            24,
+        );
+        asym::KeyInfo {
+            alg: (*key).alg_id,
+            bitlen: a.bitlen,
+            curve_id: a.curve_id,
+            flags: a.flags,
+            dss_seed,
+        }
     }
 }
 
@@ -164,7 +197,12 @@ unsafe fn keys<'a>(key: *mut key) -> &'a mut asym::Keys {
 /// Reads BCRYPT_{PKCS1,PSS,OAEP}_PADDING_INFO; which one depends on `flags`
 /// (bcrypt passes exactly one padding flag).
 unsafe fn padding(p: *const c_void, flags: u32) -> asym::Padding {
-    let mut pad = asym::Padding { present: !p.is_null(), alg: None, salt: 0, label: None };
+    let mut pad = asym::Padding {
+        present: !p.is_null(),
+        alg: None,
+        salt: 0,
+        label: None,
+    };
     if p.is_null() {
         return pad;
     }
@@ -172,7 +210,8 @@ unsafe fn padding(p: *const c_void, flags: u32) -> asym::Padding {
         if flags & sys::BCRYPT_PAD_OAEP != 0 {
             let o = &*(p as *const sys::BCRYPT_OAEP_PADDING_INFO);
             pad.alg = wide(o.pszAlgId);
-            pad.label = (!o.pbLabel.is_null()).then(|| slice(o.pbLabel, o.cbLabel as usize).to_vec());
+            pad.label =
+                (!o.pbLabel.is_null()).then(|| slice(o.pbLabel, o.cbLabel as usize).to_vec());
         } else if flags & sys::BCRYPT_PAD_PSS != 0 {
             let s = &*(p as *const sys::BCRYPT_PSS_PADDING_INFO);
             pad.alg = wide(s.pszAlgId);
@@ -196,7 +235,11 @@ entry!(vermouth_bcrypt_key_asymmetric_export, |args| {
     let size = out.data.len();
     *p.ret_len = size as u32;
     if (p.len as usize) < size {
-        return if out.strict { Err(STATUS_BUFFER_TOO_SMALL) } else { Ok(()) };
+        return if out.strict {
+            Err(STATUS_BUFFER_TOO_SMALL)
+        } else {
+            Ok(())
+        };
     }
     if !p.buf.is_null() {
         slice_mut(p.buf, size).copy_from_slice(&out.data);
@@ -209,7 +252,11 @@ entry!(vermouth_bcrypt_key_asymmetric_import, |args| {
     let mut i = info(p.key);
     let r = asym::import(&mut i, keys(p.key), p.flags, slice(p.buf, p.len as usize));
     if r.is_ok() {
-        ptr::copy_nonoverlapping(i.dss_seed.as_ptr(), &mut (*p.key).u.a.dss_seed as *mut _ as *mut u8, 24);
+        ptr::copy_nonoverlapping(
+            i.dss_seed.as_ptr(),
+            &mut (*p.key).u.a.dss_seed as *mut _ as *mut u8,
+            24,
+        );
     }
     r
 });
@@ -218,7 +265,14 @@ entry!(vermouth_bcrypt_key_asymmetric_sign, |args| {
     let p = &*(args as *const sys::key_asymmetric_sign_params);
     let pad = padding(p.padding, p.flags);
     let input = slice(p.input, p.input_len as usize);
-    match asym::sign(&info(p.key), keys(p.key), &pad, p.flags, input, !p.output.is_null())? {
+    match asym::sign(
+        &info(p.key),
+        keys(p.key),
+        &pad,
+        p.flags,
+        input,
+        !p.output.is_null(),
+    )? {
         asym::Signed::Size(n) => *p.ret_len = n,
         asym::Signed::Signature(sig) => {
             *p.ret_len = sig.len() as u32;
@@ -255,7 +309,11 @@ entry!(vermouth_bcrypt_key_asymmetric_encrypt, |args| {
         let size = len_from_bitlen(i.bitlen);
         if p.output.is_null() || size > p.output_len as usize {
             *p.ret_len = size as u32;
-            return if p.output.is_null() { Ok(()) } else { Err(STATUS_BUFFER_TOO_SMALL) };
+            return if p.output.is_null() {
+                Ok(())
+            } else {
+                Err(STATUS_BUFFER_TOO_SMALL)
+            };
         }
     }
     let pad = padding(p.padding, p.flags);
@@ -274,7 +332,13 @@ entry!(vermouth_bcrypt_key_asymmetric_encrypt, |args| {
 entry!(vermouth_bcrypt_key_asymmetric_decrypt, |args| {
     let p = &*(args as *const sys::key_asymmetric_decrypt_params);
     let pad = padding(p.padding, p.flags);
-    let out = asym::decrypt(&info(p.key), keys(p.key), &pad, p.flags, slice(p.input, p.input_len as usize))?;
+    let out = asym::decrypt(
+        &info(p.key),
+        keys(p.key),
+        &pad,
+        p.flags,
+        slice(p.input, p.input_len as usize),
+    )?;
     *p.ret_len = out.len() as u32;
     if p.output_len as usize >= out.len() {
         slice_mut(p.output, out.len()).copy_from_slice(&out);

@@ -35,7 +35,13 @@ impl RsaPriv {
         }
         let phi = (&p - &one) * (&q - &one);
         let d = invert(&e, &phi).ok_or(STATUS_INTERNAL_ERROR)?;
-        Ok(RsaPriv { n: &p * &q, e, d, p, q })
+        Ok(RsaPriv {
+            n: &p * &q,
+            e,
+            d,
+            p,
+            q,
+        })
     }
 
     pub fn generate(bits: usize) -> Result<RsaPriv> {
@@ -57,7 +63,10 @@ impl RsaPriv {
     }
 
     pub fn public(&self) -> RsaPub {
-        RsaPub { n: self.n.clone(), e: self.e.clone() }
+        RsaPub {
+            n: self.n.clone(),
+            e: self.e.clone(),
+        }
     }
 
     pub fn dp(&self) -> BigUint {
@@ -119,7 +128,11 @@ impl RsaPriv {
         if em.len() < 11 || em[0] != 0 || em[1] != 2 {
             return Err(STATUS_INTERNAL_ERROR);
         }
-        let sep = em[2..].iter().position(|&b| b == 0).ok_or(STATUS_INTERNAL_ERROR)? + 2;
+        let sep = em[2..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(STATUS_INTERNAL_ERROR)?
+            + 2;
         if sep < 10 {
             return Err(STATUS_INTERNAL_ERROR);
         }
@@ -143,7 +156,10 @@ impl RsaPriv {
             return Err(STATUS_INTERNAL_ERROR);
         }
         let rest = &db[h_len..];
-        let one = rest.iter().position(|&b| b != 0).ok_or(STATUS_INTERNAL_ERROR)?;
+        let one = rest
+            .iter()
+            .position(|&b| b != 0)
+            .ok_or(STATUS_INTERNAL_ERROR)?;
         if rest[one] != 1 {
             return Err(STATUS_INTERNAL_ERROR);
         }
@@ -173,7 +189,9 @@ impl RsaPub {
     }
 
     pub fn verify_pss(&self, hash: Hash, digest: &[u8], sig: &[u8], salt_len: usize) -> bool {
-        let Ok(m) = self.public_op(sig) else { return false };
+        let Ok(m) = self.public_op(sig) else {
+            return false;
+        };
         pss_verify(hash, digest, &m, self.n.bits() - 1, salt_len)
     }
 
@@ -285,7 +303,9 @@ fn pss_verify(hash: Hash, digest: &[u8], m: &BigUint, em_bits: usize, salt_len: 
     if digest.len() != h_len || em_len < h_len + salt_len + 2 {
         return false;
     }
-    let Some(em) = to_fixed(m, em_len) else { return false };
+    let Some(em) = to_fixed(m, em_len) else {
+        return false;
+    };
     if em[em_len - 1] != 0xbc {
         return false;
     }
@@ -295,7 +315,9 @@ fn pss_verify(hash: Hash, digest: &[u8], m: &BigUint, em_bits: usize, salt_len: 
     if masked_db[0] & top_mask != 0 {
         return false;
     }
-    let Ok(mask) = mgf1(hash, h, masked_db.len()) else { return false };
+    let Ok(mask) = mgf1(hash, h, masked_db.len()) else {
+        return false;
+    };
     let mut db = masked_db.to_vec();
     xor(&mut db, &mask);
     db[0] &= !top_mask;
@@ -304,7 +326,8 @@ fn pss_verify(hash: Hash, digest: &[u8], m: &BigUint, em_bits: usize, salt_len: 
         return false;
     }
     let salt = &db[db.len() - salt_len..];
-    hash.digest(&[&[0u8; 8], digest, salt]).is_ok_and(|h2| h2 == h)
+    hash.digest(&[&[0u8; 8], digest, salt])
+        .is_ok_and(|h2| h2 == h)
 }
 
 #[cfg(test)]
@@ -350,7 +373,10 @@ mod tests {
         let k = key();
         let c = k.public().encrypt_pkcs1(b"secret").unwrap();
         assert_eq!(k.decrypt_pkcs1(&c).unwrap(), b"secret");
-        let c = k.public().encrypt_oaep(Hash::Sha1, b"label", b"secret").unwrap();
+        let c = k
+            .public()
+            .encrypt_oaep(Hash::Sha1, b"label", b"secret")
+            .unwrap();
         assert_eq!(k.decrypt_oaep(Hash::Sha1, b"label", &c).unwrap(), b"secret");
         assert!(k.decrypt_oaep(Hash::Sha1, b"other", &c).is_err());
     }

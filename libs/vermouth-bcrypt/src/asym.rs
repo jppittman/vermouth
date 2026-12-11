@@ -89,8 +89,14 @@ const _: () = {
 fn is_ecc(alg: alg_id) -> bool {
     matches!(
         alg,
-        ALG_ID_ECDH | ALG_ID_ECDH_P256 | ALG_ID_ECDH_P384 | ALG_ID_ECDH_P521
-            | ALG_ID_ECDSA | ALG_ID_ECDSA_P256 | ALG_ID_ECDSA_P384 | ALG_ID_ECDSA_P521
+        ALG_ID_ECDH
+            | ALG_ID_ECDH_P256
+            | ALG_ID_ECDH_P384
+            | ALG_ID_ECDH_P521
+            | ALG_ID_ECDSA
+            | ALG_ID_ECDSA_P256
+            | ALG_ID_ECDSA_P384
+            | ALG_ID_ECDSA_P521
     )
 }
 
@@ -121,7 +127,10 @@ fn import_curve(alg: alg_id) -> Option<Curve> {
 }
 
 fn ecc_magic(alg: alg_id, curve: Curve, private: bool) -> u32 {
-    let ecdh = matches!(alg, ALG_ID_ECDH | ALG_ID_ECDH_P256 | ALG_ID_ECDH_P384 | ALG_ID_ECDH_P521);
+    let ecdh = matches!(
+        alg,
+        ALG_ID_ECDH | ALG_ID_ECDH_P256 | ALG_ID_ECDH_P384 | ALG_ID_ECDH_P521
+    );
     match (ecdh, curve, private) {
         (true, Curve::P256, false) => sys::BCRYPT_ECDH_PUBLIC_P256_MAGIC,
         (true, Curve::P384, false) => sys::BCRYPT_ECDH_PUBLIC_P384_MAGIC,
@@ -189,7 +198,9 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn bytes(&self, off: usize, len: usize) -> Result<&'a [u8]> {
-        off.checked_add(len).and_then(|end| self.buf.get(off..end)).ok_or(STATUS_INVALID_PARAMETER)
+        off.checked_add(len)
+            .and_then(|end| self.buf.get(off..end))
+            .ok_or(STATUS_INVALID_PARAMETER)
     }
     fn u32(&self, off: usize) -> Result<u32> {
         Ok(u32::from_le_bytes(self.bytes(off, 4)?.try_into().unwrap()))
@@ -245,28 +256,40 @@ pub fn export(info: &KeyInfo, keys: &Keys, flags: u32) -> Result<Exported> {
     let data = match info.alg {
         alg if is_ecc(alg) => export_ecc(info, keys, public)?,
         ALG_ID_RSA | ALG_ID_RSA_SIGN if public => export_rsa_public(info, keys)?,
-        ALG_ID_RSA | ALG_ID_RSA_SIGN => export_rsa(info, keys, flags & sys::KEY_EXPORT_FLAG_RSA_FULL != 0)?,
+        ALG_ID_RSA | ALG_ID_RSA_SIGN => {
+            export_rsa(info, keys, flags & sys::KEY_EXPORT_FLAG_RSA_FULL != 0)?
+        }
         ALG_ID_DSA if public && info.legacy_dsa() => export_dsa_capi(info, keys, true)?,
         ALG_ID_DSA if public => export_dsa_public(info, keys)?,
         ALG_ID_DSA if info.legacy_dsa() => export_dsa_capi(info, keys, false)?,
         ALG_ID_DSA => return Err(STATUS_NOT_IMPLEMENTED),
         ALG_ID_DH if flags & sys::KEY_EXPORT_FLAG_DH_PARAMETERS != 0 => {
-            return Ok(Exported { data: export_dh_params(info, keys)?, strict: true });
+            return Ok(Exported {
+                data: export_dh_params(info, keys)?,
+                strict: true,
+            });
         }
         ALG_ID_DH => export_dh(info, keys, public)?,
         _ => return Err(STATUS_NOT_IMPLEMENTED),
     };
-    Ok(Exported { data, strict: false })
+    Ok(Exported {
+        data,
+        strict: false,
+    })
 }
 
 fn export_ecc(info: &KeyInfo, keys: &Keys, public: bool) -> Result<Vec<u8>> {
     let curve = key_curve(info).ok_or(STATUS_NOT_IMPLEMENTED)?;
     let size = curve.size();
     let (x, y, d) = if public {
-        let Some(Pub::Ecc(k)) = &keys.pubkey else { return Err(STATUS_INVALID_PARAMETER) };
+        let Some(Pub::Ecc(k)) = &keys.pubkey else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         (&k.x, &k.y, None)
     } else {
-        let Some(Priv::Ecc(k)) = &keys.privkey else { return Err(STATUS_INVALID_PARAMETER) };
+        let Some(Priv::Ecc(k)) = &keys.privkey else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         (&k.x, &k.y, Some(&k.d))
     };
     let mut b = Blob::new();
@@ -280,10 +303,17 @@ fn export_ecc(info: &KeyInfo, keys: &Keys, public: bool) -> Result<Vec<u8>> {
 }
 
 fn export_rsa_public(info: &KeyInfo, keys: &Keys) -> Result<Vec<u8>> {
-    let Some(Pub::Rsa(k)) = &keys.pubkey else { return Err(STATUS_INVALID_PARAMETER) };
+    let Some(Pub::Rsa(k)) = &keys.pubkey else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
     let size = info.size();
     let mut b = Blob::new();
-    b.u32(sys::BCRYPT_RSAPUBLIC_MAGIC).u32(info.bitlen).u32(0).u32(0).u32(0).u32(0);
+    b.u32(sys::BCRYPT_RSAPUBLIC_MAGIC)
+        .u32(info.bitlen)
+        .u32(0)
+        .u32(0)
+        .u32(0)
+        .u32(0);
     let cb_exp = b.int(&k.e, size, false);
     let cb_mod = b.int(&k.n, size, true);
     b.patch_u32(8, cb_exp as u32);
@@ -292,10 +322,16 @@ fn export_rsa_public(info: &KeyInfo, keys: &Keys) -> Result<Vec<u8>> {
 }
 
 fn export_rsa(info: &KeyInfo, keys: &Keys, full: bool) -> Result<Vec<u8>> {
-    let Some(Priv::Rsa(k)) = &keys.privkey else { return Err(STATUS_INVALID_PARAMETER) };
+    let Some(Priv::Rsa(k)) = &keys.privkey else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
     let size = info.size();
     let half = size / 2;
-    let magic = if full { sys::BCRYPT_RSAFULLPRIVATE_MAGIC } else { sys::BCRYPT_RSAPRIVATE_MAGIC };
+    let magic = if full {
+        sys::BCRYPT_RSAFULLPRIVATE_MAGIC
+    } else {
+        sys::BCRYPT_RSAPRIVATE_MAGIC
+    };
     let mut b = Blob::new();
     b.u32(magic).u32(info.bitlen).u32(0).u32(0).u32(0).u32(0);
     let cb_exp = b.int(&k.e, size, false);
@@ -318,13 +354,18 @@ fn export_dsa_public(info: &KeyInfo, keys: &Keys) -> Result<Vec<u8>> {
     if info.bitlen > 1024 {
         return Err(STATUS_NOT_IMPLEMENTED);
     }
-    let Some(Pub::Dsa(k)) = &keys.pubkey else { return Err(STATUS_INVALID_PARAMETER) };
+    let Some(Pub::Dsa(k)) = &keys.pubkey else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
     if datum(&k.q).len() > Q_SIZE + 1 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let size = info.size();
     let mut b = Blob::new();
-    b.u32(sys::BCRYPT_DSA_PUBLIC_MAGIC).u32(size as u32).bytes(&[0; 4]).bytes(&[0; 20]);
+    b.u32(sys::BCRYPT_DSA_PUBLIC_MAGIC)
+        .u32(size as u32)
+        .bytes(&[0; 4])
+        .bytes(&[0; 20]);
     b.int(&k.q, Q_SIZE, true);
     b.int(&k.p, size, true);
     b.int(&k.g, size, true);
@@ -344,7 +385,9 @@ fn export_dsa_capi(info: &KeyInfo, keys: &Keys, public: bool) -> Result<Vec<u8>>
             _ => return Err(STATUS_INVALID_PARAMETER),
         }
     } else {
-        let Some(Priv::Dsa(k)) = &keys.privkey else { return Err(STATUS_INVALID_PARAMETER) };
+        let Some(Priv::Dsa(k)) = &keys.privkey else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         if datum(&k.q).len() > 21 || datum(&k.x).len() > 21 {
             return Err(STATUS_NOT_SUPPORTED);
         }
@@ -354,7 +397,11 @@ fn export_dsa_capi(info: &KeyInfo, keys: &Keys, public: bool) -> Result<Vec<u8>>
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut b = Blob::new();
-    b.u8(if public { sys::PUBLICKEYBLOB } else { sys::PRIVATEKEYBLOB } as u8)
+    b.u8(if public {
+        sys::PUBLICKEYBLOB
+    } else {
+        sys::PRIVATEKEYBLOB
+    } as u8)
         .u8(2)
         .u16(0)
         .u32(sys::CALG_DSS_SIGN)
@@ -375,13 +422,17 @@ fn export_dh(info: &KeyInfo, keys: &Keys, public: bool) -> Result<Vec<u8>> {
     let size = info.size();
     let mut b = Blob::new();
     if public {
-        let Some(Pub::Dh(k)) = &keys.pubkey else { return Err(STATUS_INVALID_PARAMETER) };
+        let Some(Pub::Dh(k)) = &keys.pubkey else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         b.u32(sys::BCRYPT_DH_PUBLIC_MAGIC).u32(size as u32);
         b.int(&k.params.p, size, true);
         b.int(&k.params.g, size, true);
         b.int(&k.y, size, true);
     } else {
-        let Some(Priv::Dh(k)) = &keys.privkey else { return Err(STATUS_INVALID_PARAMETER) };
+        let Some(Priv::Dh(k)) = &keys.privkey else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         b.u32(sys::BCRYPT_DH_PRIVATE_MAGIC).u32(size as u32);
         b.int(&k.params.p, size, true);
         b.int(&k.params.g, size, true);
@@ -395,7 +446,9 @@ fn export_dh_params(info: &KeyInfo, keys: &Keys) -> Result<Vec<u8>> {
     let params = keys.dh_params.as_ref().ok_or(STATUS_INVALID_PARAMETER)?;
     let size = info.size();
     let mut b = Blob::new();
-    b.u32((12 + size * 2) as u32).u32(sys::BCRYPT_DH_PARAMETERS_MAGIC).u32(size as u32);
+    b.u32((12 + size * 2) as u32)
+        .u32(sys::BCRYPT_DH_PARAMETERS_MAGIC)
+        .u32(size as u32);
     b.int(&params.p, size, true);
     b.int(&params.g, size, true);
     Ok(b.0)
@@ -471,12 +524,18 @@ pub fn import(info: &mut KeyInfo, keys: &mut Keys, flags: u32, buf: &[u8]) -> Re
         ALG_ID_DSA => return Err(STATUS_NOT_IMPLEMENTED),
         ALG_ID_DH if flags & sys::KEY_IMPORT_FLAG_DH_PARAMETERS != 0 => {
             let n = r.u32(8)? as usize;
-            keys.dh_params = Some(DhParams { p: r.int(12, n)?, g: r.int(12 + n, n)? });
+            keys.dh_params = Some(DhParams {
+                p: r.int(12, n)?,
+                g: r.int(12 + n, n)?,
+            });
             return Ok(());
         }
         ALG_ID_DH => {
             let n = r.u32(4)? as usize;
-            let params = DhParams { p: r.int(8, n)?, g: r.int(8 + n, n)? };
+            let params = DhParams {
+                p: r.int(8, n)?,
+                g: r.int(8 + n, n)?,
+            };
             let y = r.int(8 + 2 * n, n)?;
             keys.dh_params = Some(params.clone());
             if public {
@@ -522,18 +581,27 @@ pub enum Signed {
     Signature(Vec<u8>),
 }
 
-pub fn sign(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, input: &[u8], want_output: bool) -> Result<Signed> {
-    let ecdsa = matches!(info.alg, ALG_ID_ECDSA_P256 | ALG_ID_ECDSA_P384 | ALG_ID_ECDSA_P521);
+pub fn sign(
+    info: &KeyInfo,
+    keys: &Keys,
+    pad: &Padding,
+    flags: u32,
+    input: &[u8],
+    want_output: bool,
+) -> Result<Signed> {
+    let ecdsa = matches!(
+        info.alg,
+        ALG_ID_ECDSA_P256 | ALG_ID_ECDSA_P384 | ALG_ID_ECDSA_P521
+    );
     let mut hash = None;
     let mut pss_salt = None;
     if ecdsa {
         let h = Hash::from_len(input.len()).ok_or(STATUS_INVALID_PARAMETER)?;
-        if flags == sys::BCRYPT_PAD_PKCS1 {
-            if let Some(id) = &pad.alg {
-                if Hash::from_id(id) != Some(h) {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-            }
+        if flags == sys::BCRYPT_PAD_PKCS1
+            && let Some(id) = &pad.alg
+            && Hash::from_id(id) != Some(h)
+        {
+            return Err(STATUS_INVALID_PARAMETER);
         }
     } else if info.alg == ALG_ID_DSA {
         if input.len() != 20 {
@@ -591,14 +659,23 @@ pub fn sign(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, input: &[u8]
     }
 }
 
-pub fn verify(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, hash: &[u8], sig: &[u8]) -> Result<()> {
+pub fn verify(
+    info: &KeyInfo,
+    keys: &Keys,
+    pad: &Padding,
+    flags: u32,
+    hash: &[u8],
+    sig: &[u8],
+) -> Result<()> {
     let pubkey = keys.pubkey.as_ref();
     let ok = match info.alg {
         ALG_ID_ECDSA_P256 | ALG_ID_ECDSA_P384 | ALG_ID_ECDSA_P521 => {
             if !matches!(hash.len(), 20 | 32 | 48) {
                 return Err(STATUS_INVALID_SIGNATURE);
             }
-            let Some(Pub::Ecc(k)) = pubkey else { return Err(STATUS_INVALID_SIGNATURE) };
+            let Some(Pub::Ecc(k)) = pubkey else {
+                return Err(STATUS_INVALID_SIGNATURE);
+            };
             k.verify(hash, sig)
         }
         ALG_ID_RSA | ALG_ID_RSA_SIGN => {
@@ -607,7 +684,9 @@ pub fn verify(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, hash: &[u8
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 let h = pad.alg.as_deref().map(hash_of).transpose()?;
-                let Some(Pub::Rsa(k)) = pubkey else { return Err(STATUS_INVALID_SIGNATURE) };
+                let Some(Pub::Rsa(k)) = pubkey else {
+                    return Err(STATUS_INVALID_SIGNATURE);
+                };
                 k.verify_pkcs1(h, hash, sig)
             } else if flags & sys::BCRYPT_PAD_PSS != 0 {
                 if !pad.present {
@@ -615,7 +694,9 @@ pub fn verify(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, hash: &[u8
                 }
                 let id = pad.alg.as_deref().ok_or(STATUS_INVALID_SIGNATURE)?;
                 let h = hash_of(id)?;
-                let Some(Pub::Rsa(k)) = pubkey else { return Err(STATUS_INVALID_SIGNATURE) };
+                let Some(Pub::Rsa(k)) = pubkey else {
+                    return Err(STATUS_INVALID_SIGNATURE);
+                };
                 k.verify_pss(h, hash, sig, pad.salt as usize)
             } else {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -625,17 +706,31 @@ pub fn verify(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, hash: &[u8
             if hash.len() != 20 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let Some(Pub::Dsa(k)) = pubkey else { return Err(STATUS_INVALID_SIGNATURE) };
+            let Some(Pub::Dsa(k)) = pubkey else {
+                return Err(STATUS_INVALID_SIGNATURE);
+            };
             let (r, s) = sig.split_at(sig.len() / 2);
             k.verify(hash, &from_be(r), &from_be(s))
         }
         _ => return Err(STATUS_NOT_IMPLEMENTED),
     };
-    if ok { Ok(()) } else { Err(STATUS_INVALID_SIGNATURE) }
+    if ok {
+        Ok(())
+    } else {
+        Err(STATUS_INVALID_SIGNATURE)
+    }
 }
 
-pub fn encrypt(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, input: &[u8]) -> Result<Vec<u8>> {
-    let Some(pubkey) = &keys.pubkey else { return Err(STATUS_INVALID_HANDLE) };
+pub fn encrypt(
+    info: &KeyInfo,
+    keys: &Keys,
+    pad: &Padding,
+    flags: u32,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    let Some(pubkey) = &keys.pubkey else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
     let oaep = if info.alg == ALG_ID_RSA && flags & sys::BCRYPT_PAD_OAEP != 0 {
         let (true, Some(id), Some(label)) = (pad.present, &pad.alg, &pad.label) else {
             return Err(STATUS_INVALID_PARAMETER);
@@ -644,21 +739,33 @@ pub fn encrypt(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, input: &[
     } else {
         None
     };
-    let Pub::Rsa(k) = pubkey else { return Err(STATUS_INTERNAL_ERROR) };
+    let Pub::Rsa(k) = pubkey else {
+        return Err(STATUS_INTERNAL_ERROR);
+    };
     match oaep {
         Some((h, label)) => k.encrypt_oaep(h, label, input),
         None => k.encrypt_pkcs1(input),
     }
 }
 
-pub fn decrypt(info: &KeyInfo, keys: &Keys, pad: &Padding, flags: u32, input: &[u8]) -> Result<Vec<u8>> {
+pub fn decrypt(
+    info: &KeyInfo,
+    keys: &Keys,
+    pad: &Padding,
+    flags: u32,
+    input: &[u8],
+) -> Result<Vec<u8>> {
     let oaep = if info.alg == ALG_ID_RSA && flags & sys::BCRYPT_PAD_OAEP != 0 {
-        let (true, Some(id)) = (pad.present, &pad.alg) else { return Err(STATUS_INVALID_PARAMETER) };
+        let (true, Some(id)) = (pad.present, &pad.alg) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         Some((hash_of(id)?, pad.label.clone().unwrap_or_default()))
     } else {
         None
     };
-    let Some(Priv::Rsa(k)) = &keys.privkey else { return Err(STATUS_INTERNAL_ERROR) };
+    let Some(Priv::Rsa(k)) = &keys.privkey else {
+        return Err(STATUS_INTERNAL_ERROR);
+    };
     match oaep {
         Some((h, label)) => k.decrypt_oaep(h, &label, input),
         None => k.decrypt_pkcs1(input),
@@ -675,5 +782,9 @@ pub fn derive(privkey: &Keys, pubkey: &Keys) -> Result<Vec<u8>> {
 }
 
 pub fn duplicate(orig: &Keys) -> Keys {
-    Keys { privkey: orig.privkey.clone(), pubkey: orig.pubkey.clone(), dh_params: None }
+    Keys {
+        privkey: orig.privkey.clone(),
+        pubkey: orig.pubkey.clone(),
+        dh_params: None,
+    }
 }
