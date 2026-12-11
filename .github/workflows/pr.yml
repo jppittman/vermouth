@@ -1,0 +1,150 @@
+# The merge gate. The one required check is the `gate` job: it runs even
+# when a job it needs failed or was skipped, and fails unless every one of
+# them succeeded, so a broken or skipped job can never let a PR through.
+#
+# Conformance: the PR's build runs Wine's whole suite once; `wtgate check`
+# compares it, test file by test file and failing check by failing check,
+# with main's own baseline for the PR's base commit (main.yml), then re-runs
+# anything worse on both builds side by side and blocks only what the PR
+# build reproduces and main's does not. The gate tool is built from the base
+# commit's ci/, not the PR's, so a PR cannot loosen the rules it is judged by.
+name: pr
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends flex bison libclang-dev
+      - name: Configure (for crates that bind to Wine headers)
+        run: ./configure -q --enable-win64 --without-x --without-freetype --without-mingw --with-vermouth-font
+      - run: ci/rust-lint.sh
+
+  suite:
+    uses: ./.github/workflows/wine-suite.yml
+
+  gate:
+    if: always()
+    needs: [rust, suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Every job must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' >/dev/null
+
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2, path: pr-src }
+
+      - name: Find the base commit and main's results for it
+        id: base
+        run: |
+          base=$(git -C pr-src rev-parse HEAD^1)
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+          echo "base commit: $base"
+          # Wait for main's run on the base commit (it may still be going).
+          for i in $(seq 120); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$base&event=push&per_page=1" \
+                  --jq '.workflow_runs[0] | select(.) | "\(.id) \(.status) \(.conclusion)"')
+            [ -n "$run" ] || break
+            read -r id status conclusion <<<"$run"
+            [ "$status" = completed ] && break
+            echo "main run $id is $status; waiting"; sleep 60
+          done
+          if [ -z "$run" ]; then
+            echo "bootstrap=1" >> "$GITHUB_OUTPUT"
+            echo "::warning::main has no CI run for $base"
+            exit 0
+          fi
+          if [ "$status" != completed ] || [ "$conclusion" != success ]; then
+            echo "::error::main's run $id for $base is $status/$conclusion; the baseline is unusable"
+            exit 1
+          fi
+          echo "run=$id" >> "$GITHUB_OUTPUT"
+
+      # The gate is judged by base's rules. Only when base predates the gate
+      # (no main run and no gate tool at base) does the PR's own copy run.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base-src
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - name: Bootstrap check
+        if: steps.base.outputs.bootstrap == '1'
+        run: |
+          if [ -e base-src/ci/winetest-runner/src/gate.rs ]; then
+            echo "::error::base has the gate but main has no run for it; re-run main.yml for the base commit"
+            exit 1
+          fi
+          echo "::notice::Bootstrap: base predates the gate, so there is no baseline to compare with. Conformance is not gated for this PR."
+
+      - name: Install dependencies
+        if: steps.base.outputs.bootstrap != '1'
+        run: pr-src/ci/build/apt-deps.sh
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with: { name: tree-linux, path: dl/pr }
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with: { pattern: records-r1-s*, path: dl/records }
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          name: tree-linux
+          path: dl/base
+          run-id: ${{ steps.base.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          name: baseline
+          path: dl/baseline
+          run-id: ${{ steps.base.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Unpack
+        if: steps.base.outputs.bootstrap != '1'
+        run: |
+          for side in pr base; do
+            mkdir -p "$RUNNER_TEMP/$side" && zstd -dc "dl/$side/tree.tar.zst" | tar -xf - -C "$RUNNER_TEMP/$side"
+            rm "dl/$side/tree.tar.zst"
+          done
+          mkdir -p records && find dl/records -path '*/records/*.json' -exec cp {} records/ \;
+          echo "$(ls records | wc -l) PR records"
+      - uses: taiki-e/install-action@v2
+        if: steps.base.outputs.bootstrap != '1'
+        with: { tool: cargo-nextest }
+      - name: Start X and audio
+        if: steps.base.outputs.bootstrap != '1'
+        run: pr-src/ci/build/xorg-dummy.sh
+      - name: Compare with main and confirm
+        if: steps.base.outputs.bootstrap != '1'
+        working-directory: base-src/ci/winetest-runner
+        run: |
+          export WINETEST_TREE="$RUNNER_TEMP/pr" WINETEST_DISPLAY=:0
+          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+          cargo run -q --locked --release --bin wtgate -- check \
+            --baseline "$GITHUB_WORKSPACE/dl/baseline/baseline.json" \
+            --records "$GITHUB_WORKSPACE/records" \
+            --base-tree "$RUNNER_TEMP/base" --pr-tree "$RUNNER_TEMP/pr" \
+            --budget-secs 3600 --scratch "$RUNNER_TEMP/wtgate"

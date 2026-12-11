@@ -4,6 +4,8 @@
 
 pub mod config;
 pub mod discover;
+pub mod gate;
+pub mod record;
 pub mod run;
 pub mod summary;
 

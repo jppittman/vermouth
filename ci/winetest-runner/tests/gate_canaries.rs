@@ -1,0 +1,258 @@
+//! Canaries for the merge gate: pairs of fake builds (main and a PR) where
+//! the right verdict is known, run through the same compare-and-confirm
+//! path CI uses. A change to the gate that lets one of these through, or
+//! blocks a clean one, fails here before it can weaken the real gate.
+//!
+//! Each fake build's `wine` reads `<tree>/behaviour`: one `unit mode` per
+//! line. Modes: `pass`, `fail:<line>[,<line>...]` (failing checks in
+//! `<unit>.c`), `crash`, `every<k>:<r>` (fails at line 7 on run n of this build when
+//! n % k == r, counting from 0: a flaky test with a known rate).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use winetest_runner::gate::{self, Baseline, Builds, Decision, TreeSiteMap};
+use winetest_runner::record::Record;
+use winetest_runner::run::{ensure_prefix, run_unit_record};
+use winetest_runner::{Config, discover};
+
+const FAKE_WINE: &str = r#"#!/bin/sh
+case "$1" in wineboot.exe) mkdir -p "$WINEPREFIX"; exit 0;; esac
+UNIT="$2"
+TREE=$(dirname "$0")
+MODE=$(awk -v u="$UNIT" '$1 == u { print $2 }' "$TREE/behaviour")
+summary() { [ "$1" = 1 ] && noun=failure || noun=failures
+  echo "0abc:$UNIT: 9 tests executed (0 marked as todo, 0 as flaky, $1 $noun), 0 skipped."; }
+case "$MODE" in
+  pass) summary 0; exit 0;;
+  crash) echo "0abc:$UNIT: unhandled exception c0000005 at 0000000000001234"; exit 5;;
+  every*)
+    spec=${MODE#every}; k=${spec%%:*}; r=${spec#*:}
+    n=$(cat "$TREE/n.$UNIT" 2>/dev/null || echo 0); echo $((n + 1)) > "$TREE/n.$UNIT"
+    if [ $((n % k)) = "$r" ]; then echo "$UNIT.c:7: Test failed: sometimes"; summary 1; exit 1; fi
+    summary 0; exit 0;;
+  fail:*)
+    lines=$(echo "${MODE#fail:}" | tr ',' ' '); k=0
+    for l in $lines; do echo "$UNIT.c:$l: Test failed: no"; k=$((k + 1)); done
+    summary $k; exit $k;;
+esac
+exit 99
+"#;
+
+/// A fake built tree with test files `units`, each with a source file of
+/// `src_lines` lines, behaving as `behaviour` says.
+fn tree(root: &Path, name: &str, behaviour: &[(&str, &str)], src: &[(&str, &str)]) -> PathBuf {
+    let tree = root.join(name);
+    let tests = tree.join("dlls/fake/tests");
+    fs::create_dir_all(tests.join("x86_64-windows")).unwrap();
+    fs::create_dir_all(tree.join("server")).unwrap();
+    fs::write(tests.join("x86_64-windows/fake_test.exe"), "").unwrap();
+    let list: String = behaviour
+        .iter()
+        .map(|(u, _)| format!("    {{ \"{u}\", func_{u} }},\n"))
+        .collect();
+    fs::write(tests.join("testlist.c"), list).unwrap();
+    let modes: String = behaviour
+        .iter()
+        .map(|(u, m)| format!("{u} {m}\n"))
+        .collect();
+    fs::write(tree.join("behaviour"), modes).unwrap();
+    for (unit, text) in src {
+        fs::write(tests.join(format!("{unit}.c")), text).unwrap();
+    }
+    for (path, body) in [
+        ("wine", FAKE_WINE),
+        ("server/wineserver", "#!/bin/sh\nexit 0\n"),
+    ] {
+        let path = tree.join(path);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    tree
+}
+
+fn config(tree: &Path, scratch: &Path) -> Config {
+    Config {
+        wine: tree.join("wine"),
+        prefix: scratch.join("prefix"),
+        scratch: scratch.to_path_buf(),
+        tree: tree.to_path_buf(),
+        timeout: Duration::from_secs(5),
+        winedebug: "-all".into(),
+        display: None,
+        report_flaky: false,
+        known_failures: Default::default(),
+        extra_env: vec![],
+    }
+}
+
+/// One full run of `tree`: a record per test file.
+fn full_run(tree: &Path, scratch: &Path) -> BTreeMap<String, Record> {
+    let c = config(tree, scratch);
+    ensure_prefix(&c).unwrap();
+    discover::discover(tree)
+        .unwrap()
+        .iter()
+        .map(|u| {
+            let (r, _) = run_unit_record(&c, u).unwrap();
+            (r.trial.clone(), r)
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Block,
+}
+
+/// The gate's whole decision for a PR: compare one PR run with a baseline of
+/// three main runs, confirm candidates, block on any regression, unresolved
+/// candidate or missing test file.
+fn gate(
+    base: &[(&str, &str)],
+    base_src: &[(&str, &str)],
+    pr: &[(&str, &str)],
+    pr_src: &[(&str, &str)],
+) -> Verdict {
+    let root = tempfile::tempdir().unwrap();
+    let base_tree = tree(root.path(), "base", base, base_src);
+    let pr_tree = tree(root.path(), "pr", pr, pr_src);
+    let mut b = Baseline::default();
+    for i in 0..3 {
+        b.runs += 1;
+        for r in full_run(&base_tree, &root.path().join(format!("base-run{i}"))).into_values() {
+            let seen = b.trials.entry(r.trial.clone()).or_default();
+            seen.runs += 1;
+            seen.states.insert(r.state);
+            seen.fail_sites.extend(r.fail_sites);
+        }
+    }
+    let pr_run = full_run(&pr_tree, &root.path().join("pr-run"));
+    let units = discover::discover(&pr_tree).unwrap();
+    let map = TreeSiteMap::new(&base_tree, &pr_tree, &units);
+    let cmp = gate::compare(&b, &pr_run, &map);
+    if !cmp.missing.is_empty() {
+        return Verdict::Block;
+    }
+    let template = config(&pr_tree, &root.path().join("t"));
+    let builds = Builds::new(
+        &template,
+        &base_tree,
+        &pr_tree,
+        &root.path().join("confirm"),
+    )
+    .unwrap();
+    let confirmed = gate::confirm(
+        &builds,
+        &map,
+        cmp.candidates,
+        Duration::from_secs(120),
+        &mut |_| {},
+    )
+    .unwrap();
+    if confirmed
+        .iter()
+        .any(|c| c.decision != Some(Decision::Clear))
+    {
+        Verdict::Block
+    } else {
+        Verdict::Pass
+    }
+}
+
+const SRC: &[(&str, &str)] = &[("a", "l1\nl2\nl3\nl4\nl5\n")];
+
+#[test]
+fn clean_pr_passes() {
+    let s = [("a", "fail:3"), ("b", "pass")];
+    assert_eq!(gate(&s, SRC, &s, SRC), Verdict::Pass);
+}
+
+#[test]
+fn pass_to_fail_blocks() {
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "fail:3")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn new_failing_check_in_an_already_failing_file_blocks() {
+    assert_eq!(
+        gate(&[("a", "fail:3")], SRC, &[("a", "fail:3,5")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn fail_to_crash_blocks() {
+    assert_eq!(
+        gate(&[("a", "fail:3")], SRC, &[("a", "crash")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn test_file_that_stops_running_blocks() {
+    assert_eq!(
+        gate(&[("a", "pass"), ("b", "pass")], SRC, &[("a", "pass")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn new_test_file_that_fails_blocks() {
+    assert_eq!(
+        gate(
+            &[("a", "pass")],
+            SRC,
+            &[("a", "pass"), ("n", "fail:1")],
+            SRC
+        ),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn equally_flaky_on_both_builds_passes() {
+    // Fails one run in four on both builds. Main's three baseline runs
+    // happen to miss it and the PR's one run hits it, so it is a candidate,
+    // and the side-by-side re-runs must clear it.
+    assert_eq!(
+        gate(&[("a", "every4:3")], SRC, &[("a", "every4:0")], SRC),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn deterministic_break_of_a_flaky_test_blocks() {
+    // Sometimes fails on main (and the baseline saw it); always crashes on the PR.
+    assert_eq!(
+        gate(&[("a", "every2:1")], SRC, &[("a", "crash")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn edited_test_source_does_not_shift_known_failures() {
+    // The PR inserts a line above line 3, so the same failing check is
+    // reported at line 4. It is still the same, known failure.
+    let pr_src = [("a", "l1\nl2\nnew\nl3\nl4\nl5\n")];
+    assert_eq!(
+        gate(&[("a", "fail:3")], SRC, &[("a", "fail:4")], &pr_src),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn failing_check_on_a_line_the_pr_wrote_blocks() {
+    let pr_src = [("a", "l1\nl2\nnew\nl3\nl4\nl5\n")];
+    assert_eq!(
+        gate(&[("a", "fail:3")], SRC, &[("a", "fail:3,4")], &pr_src),
+        Verdict::Block
+    );
+}

@@ -1,0 +1,72 @@
+# Main's own results are the baseline every PR is judged against: three
+# full runs of the suite on main's build, merged by `wtgate baseline` into
+# one baseline.json (a test file's known states and failing checks are the
+# union of what the three runs saw). The PR gate downloads this run's
+# baseline and tree by the PR's base commit.
+name: main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: main-${{ github.sha }}
+
+jobs:
+  suite:
+    uses: ./.github/workflows/wine-suite.yml
+    with:
+      runs: "[1, 2, 3]"
+
+  baseline:
+    needs: suite
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - uses: actions/download-artifact@v4
+        with: { pattern: records-*, path: records }
+      - name: Merge runs into baseline.json
+        run: |
+          for r in 1 2 3; do
+            mkdir -p "runs/$r"
+            find records -path "records/records-r$r-s*/records/*.json" -exec cp {} "runs/$r/" \;
+          done
+          cd ci/winetest-runner
+          cargo run -q --locked --bin wtgate -- baseline "$GITHUB_WORKSPACE/baseline.json" \
+            "$GITHUB_WORKSPACE/runs/1" "$GITHUB_WORKSPACE/runs/2" "$GITHUB_WORKSPACE/runs/3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: baseline.json
+          retention-days: 30
+
+  # Changes to the gate itself (ci/, workflows, the toolchain pin) are run
+  # by the PR's own copy of the workflow, so they are logged for audit.
+  audit-gate-changes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: Log gate changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          changed=$(git diff --name-only HEAD~1 HEAD -- .github ci rust-toolchain.toml || true)
+          [ -n "$changed" ] || exit 0
+          title="CI gate change log"
+          num=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci-audit" --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name=ci-audit -f color=d93f0b >/dev/null 2>&1 || true
+            num=$(gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="Every merged change to the CI gate is logged here." -f 'labels[]=ci-audit' --jq .number)
+          fi
+          body=$(printf '%s changed the gate:\n\n```\n%s\n```\n%s' "$(git log -1 --format='%h %s')" "$changed" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA")
+          gh api "repos/$GITHUB_REPOSITORY/issues/$num/comments" -f body="$body" >/dev/null

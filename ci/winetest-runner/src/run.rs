@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::discover::TestUnit;
+use crate::record::Record;
 use crate::summary::{self, Summary};
 
 /// How a Wine process ended.
@@ -33,6 +34,21 @@ impl From<ExitStatus> for Exit {
 /// Runs `unit`, writing its combined stdout and stderr to a log under
 /// [`Config::logs`]. Returns the summary on a pass, or why it failed.
 pub fn run_unit(config: &Config, unit: &TestUnit) -> Result<Summary, String> {
+    let (record, verdict) = run_unit_record(config, unit)?;
+    let dir = config.scratch.join("records");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.json", unit.trial_name().replace("::", "-")));
+    let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    verdict
+}
+
+/// Runs `unit` once and returns both its [`Record`] and the pass/fail
+/// verdict [`judge`] gives it. Writes the log, but not the record.
+pub fn run_unit_record(
+    config: &Config,
+    unit: &TestUnit,
+) -> Result<(Record, Result<Summary, String>), String> {
     fs::create_dir_all(config.logs()).map_err(|e| e.to_string())?;
     let log = config
         .logs()
@@ -45,12 +61,16 @@ pub fn run_unit(config: &Config, unit: &TestUnit) -> Result<Summary, String> {
         .unwrap_or(&config.tree);
     let mut cmd = wine_command(config, &config.wine);
     cmd.arg(&unit.exe).arg(&unit.unit).current_dir(cwd);
+    let start = Instant::now();
     let exit = spawn_logged(cmd, &log, config.timeout)
         .map_err(|e| format!("could not run {}: {e}", config.wine.display()))?;
+    let elapsed = start.elapsed();
     let output = fs::read(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let output = String::from_utf8_lossy(&output);
-    judge(&unit.unit, exit, &output, config.report_flaky)
-        .map_err(|why| format!("{why}\nfull log: {}", log.display()))
+    let record = Record::new(unit.trial_name(), &unit.unit, exit, &output, elapsed);
+    let verdict = judge(&unit.unit, exit, &output, config.report_flaky)
+        .map_err(|why| format!("{why}\nfull log: {}", log.display()));
+    Ok((record, verdict))
 }
 
 /// Creates the prefix once, for every trial and every process sharing this
