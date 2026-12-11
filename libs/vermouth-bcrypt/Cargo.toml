@@ -1,0 +1,37 @@
+[package]
+name = "vermouth-bcrypt"
+version = "0.1.0"
+edition = "2024"
+description = "Wine bcrypt unix backend in Rust (RustCrypto), replacing GnuTLS"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+name = "vermouth_bcrypt"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+aes = "0.9"
+des = "0.9"
+ghash = "0.6"
+p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
+p384 = { version = "0.14", features = ["ecdsa", "ecdh"] }
+p521 = { version = "0.14", features = ["ecdsa", "ecdh"] }
+ecdsa = "0.17"
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+num-bigint-dig = { version = "0.9", features = ["prime", "rand"] }
+num-integer = "0.1"
+num-traits = "0.2"
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+getrandom = "0.4"
+
+[build-dependencies]
+bindgen = "0.73"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+panic = "unwind"
