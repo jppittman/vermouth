@@ -6,6 +6,7 @@ fonts-liberation2
 fvwm
 gcc-mingw-w64-x86-64
 gettext
+jq
 libasound2-dev
 libdbus-1-dev
 libfontconfig-dev
