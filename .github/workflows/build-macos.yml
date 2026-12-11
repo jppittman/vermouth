@@ -29,6 +29,8 @@ jobs:
           path: ~/Library/Caches/ccache
           key: ccache-macos-${{ github.sha }}
           restore-keys: ccache-macos-
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install && cargo --version
       - name: Build
         run: |
           ccache -z -M 4G
