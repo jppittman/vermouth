@@ -13,6 +13,9 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 skrifa = "0.50"
 zeno = "0.3"
+# The DIB engine primitives ride along in this static library, so win32u.so
+# links one Rust runtime.
+vermouth-dib = { path = "../vermouth-dib" }
 
 [build-dependencies]
 bindgen = "0.73"

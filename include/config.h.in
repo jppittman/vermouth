@@ -678,6 +678,10 @@
 /* Define to 1 to use the vermouth-bcrypt Rust crypto backend. */
 #undef HAVE_VERMOUTH_BCRYPT
 
+/* Define to 1 to use the vermouth-crypt32 Rust PFX and root certificate
+   backend. */
+#undef HAVE_VERMOUTH_CRYPT32
+
 /* Define to 1 to use the vermouth-font Rust font backend. */
 #undef HAVE_VERMOUTH_FONT
 

@@ -22,7 +22,11 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "ntgdi_private.h"
 #include "dibdrv.h"
@@ -8036,7 +8040,11 @@ static void halftone_null( const dib_info *dst_dib, const struct bitblt_coords *
                            const dib_info *src_dib, const struct bitblt_coords *src )
 {}
 
-const primitive_funcs funcs_8888 =
+/* funcs_8888 and funcs_32 are not const: init_dib_primitives() may switch
+ * them to the Rust implementation. The DIB code tells formats apart by these
+ * tables' addresses, so the tables stay in place and only their entries
+ * change. */
+primitive_funcs funcs_8888 =
 {
     solid_rects_32,
     solid_line_32,
@@ -8058,7 +8066,7 @@ const primitive_funcs funcs_8888 =
     halftone_888
 };
 
-const primitive_funcs funcs_32 =
+primitive_funcs funcs_32 =
 {
     solid_rects_32,
     solid_line_32,
@@ -8080,7 +8088,7 @@ const primitive_funcs funcs_32 =
     halftone_32
 };
 
-const primitive_funcs funcs_24 =
+primitive_funcs funcs_24 =
 {
     solid_rects_24,
     solid_line_24,
@@ -8102,7 +8110,7 @@ const primitive_funcs funcs_24 =
     halftone_24
 };
 
-const primitive_funcs funcs_555 =
+primitive_funcs funcs_555 =
 {
     solid_rects_16,
     solid_line_16,
@@ -8124,7 +8132,7 @@ const primitive_funcs funcs_555 =
     halftone_555
 };
 
-const primitive_funcs funcs_16 =
+primitive_funcs funcs_16 =
 {
     solid_rects_16,
     solid_line_16,
@@ -8233,3 +8241,213 @@ const primitive_funcs funcs_null =
     shrink_row_null,
     halftone_null
 };
+
+#ifdef HAVE_VERMOUTH_FONT
+
+/* libs/vermouth-dib, linked through libs/vermouth-font. vermouth_dib_<name>
+ * stands in for the C primitive <name> above, with the same signature. */
+#define V(name) vermouth_dib_##name
+#define DECLARE(name) extern typeof(name) V(name);
+DECLARE(solid_rects_32)
+DECLARE(solid_line_32)
+DECLARE(pattern_rects_32)
+DECLARE(copy_rect_32)
+DECLARE(blend_rects_8888)
+DECLARE(blend_rects_32)
+DECLARE(gradient_rect_8888)
+DECLARE(gradient_rect_32)
+DECLARE(mask_rect_32)
+DECLARE(draw_glyph_8888)
+DECLARE(draw_glyph_32)
+DECLARE(draw_subpixel_glyph_8888)
+DECLARE(draw_subpixel_glyph_32)
+DECLARE(get_pixel_32)
+DECLARE(colorref_to_pixel_888)
+DECLARE(colorref_to_pixel_masks)
+DECLARE(pixel_to_colorref_888)
+DECLARE(pixel_to_colorref_masks)
+DECLARE(convert_to_8888)
+DECLARE(convert_to_32)
+DECLARE(create_rop_masks_32)
+DECLARE(create_dither_masks_null)
+DECLARE(stretch_row_32)
+DECLARE(shrink_row_32)
+DECLARE(halftone_888)
+DECLARE(halftone_32)
+DECLARE(solid_rects_24)
+DECLARE(solid_line_24)
+DECLARE(pattern_rects_24)
+DECLARE(copy_rect_24)
+DECLARE(blend_rects_24)
+DECLARE(gradient_rect_24)
+DECLARE(mask_rect_24)
+DECLARE(draw_glyph_24)
+DECLARE(draw_subpixel_glyph_24)
+DECLARE(get_pixel_24)
+DECLARE(convert_to_24)
+DECLARE(create_rop_masks_24)
+DECLARE(stretch_row_24)
+DECLARE(shrink_row_24)
+DECLARE(halftone_24)
+DECLARE(solid_rects_16)
+DECLARE(solid_line_16)
+DECLARE(pattern_rects_16)
+DECLARE(copy_rect_16)
+DECLARE(blend_rects_555)
+DECLARE(gradient_rect_555)
+DECLARE(mask_rect_16)
+DECLARE(draw_glyph_555)
+DECLARE(draw_subpixel_glyph_555)
+DECLARE(get_pixel_16)
+DECLARE(colorref_to_pixel_555)
+DECLARE(pixel_to_colorref_555)
+DECLARE(convert_to_555)
+DECLARE(create_rop_masks_16)
+DECLARE(stretch_row_16)
+DECLARE(shrink_row_16)
+DECLARE(halftone_555)
+DECLARE(blend_rects_16)
+DECLARE(gradient_rect_16)
+DECLARE(draw_glyph_16)
+DECLARE(draw_subpixel_glyph_16)
+DECLARE(convert_to_16)
+DECLARE(halftone_16)
+#undef DECLARE
+
+static const primitive_funcs vermouth_funcs_8888 =
+{
+    V(solid_rects_32),
+    V(solid_line_32),
+    V(pattern_rects_32),
+    V(copy_rect_32),
+    V(blend_rects_8888),
+    V(gradient_rect_8888),
+    V(mask_rect_32),
+    V(draw_glyph_8888),
+    V(draw_subpixel_glyph_8888),
+    V(get_pixel_32),
+    V(colorref_to_pixel_888),
+    V(pixel_to_colorref_888),
+    V(convert_to_8888),
+    V(create_rop_masks_32),
+    V(create_dither_masks_null),
+    V(stretch_row_32),
+    V(shrink_row_32),
+    V(halftone_888)
+};
+
+static const primitive_funcs vermouth_funcs_32 =
+{
+    V(solid_rects_32),
+    V(solid_line_32),
+    V(pattern_rects_32),
+    V(copy_rect_32),
+    V(blend_rects_32),
+    V(gradient_rect_32),
+    V(mask_rect_32),
+    V(draw_glyph_32),
+    V(draw_subpixel_glyph_32),
+    V(get_pixel_32),
+    V(colorref_to_pixel_masks),
+    V(pixel_to_colorref_masks),
+    V(convert_to_32),
+    V(create_rop_masks_32),
+    V(create_dither_masks_null),
+    V(stretch_row_32),
+    V(shrink_row_32),
+    V(halftone_32)
+};
+
+static const primitive_funcs vermouth_funcs_24 =
+{
+    V(solid_rects_24),
+    V(solid_line_24),
+    V(pattern_rects_24),
+    V(copy_rect_24),
+    V(blend_rects_24),
+    V(gradient_rect_24),
+    V(mask_rect_24),
+    V(draw_glyph_24),
+    V(draw_subpixel_glyph_24),
+    V(get_pixel_24),
+    V(colorref_to_pixel_888),
+    V(pixel_to_colorref_888),
+    V(convert_to_24),
+    V(create_rop_masks_24),
+    V(create_dither_masks_null),
+    V(stretch_row_24),
+    V(shrink_row_24),
+    V(halftone_24)
+};
+
+static const primitive_funcs vermouth_funcs_555 =
+{
+    V(solid_rects_16),
+    V(solid_line_16),
+    V(pattern_rects_16),
+    V(copy_rect_16),
+    V(blend_rects_555),
+    V(gradient_rect_555),
+    V(mask_rect_16),
+    V(draw_glyph_555),
+    V(draw_subpixel_glyph_555),
+    V(get_pixel_16),
+    V(colorref_to_pixel_555),
+    V(pixel_to_colorref_555),
+    V(convert_to_555),
+    V(create_rop_masks_16),
+    V(create_dither_masks_null),
+    V(stretch_row_16),
+    V(shrink_row_16),
+    V(halftone_555)
+};
+
+static const primitive_funcs vermouth_funcs_16 =
+{
+    V(solid_rects_16),
+    V(solid_line_16),
+    V(pattern_rects_16),
+    V(copy_rect_16),
+    V(blend_rects_16),
+    V(gradient_rect_16),
+    V(mask_rect_16),
+    V(draw_glyph_16),
+    V(draw_subpixel_glyph_16),
+    V(get_pixel_16),
+    V(colorref_to_pixel_masks),
+    V(pixel_to_colorref_masks),
+    V(convert_to_16),
+    V(create_rop_masks_16),
+    V(create_dither_masks_null),
+    V(stretch_row_16),
+    V(shrink_row_16),
+    V(halftone_16)
+};
+#undef V
+
+#endif
+
+/***********************************************************************
+ *           init_dib_primitives
+ *
+ * Picks the direct-colour primitives (funcs_8888, funcs_32, funcs_24,
+ * funcs_555 and funcs_16): Rust (vermouth-dib) by default, the C ones above
+ * with WINE_DIB_BACKEND=c. Called once, before
+ * any drawing.
+ */
+void init_dib_primitives(void)
+{
+#ifdef HAVE_VERMOUTH_FONT
+    const char *env = getenv( "WINE_DIB_BACKEND" );
+
+    if (!env || strcmp( env, "c" ))
+    {
+        funcs_8888 = vermouth_funcs_8888;
+        funcs_32 = vermouth_funcs_32;
+        funcs_24 = vermouth_funcs_24;
+        funcs_555 = vermouth_funcs_555;
+        funcs_16 = vermouth_funcs_16;
+    }
+    TRACE( "using the %s direct-colour primitives\n", env && !strcmp( env, "c" ) ? "C" : "vermouth" );
+#endif
+}
