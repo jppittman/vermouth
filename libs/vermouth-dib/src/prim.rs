@@ -280,19 +280,38 @@ fn rgbquad_to_8888(q: &RGBQUAD) -> u32 {
     (q.rgbRed as u32) << 16 | (q.rgbGreen as u32) << 8 | q.rgbBlue as u32
 }
 
+/// convert_to_8888 and convert_to_32: copies `src_rect` of any DIB into the
+/// top-left of a 32-bpp DIB, zero-padding each row to the DIB's width.
 pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT) {
     let w = width(src_rect);
     let pad = (dst.info.width - w).max(0);
+    let m = Masks::of(dst.info);
+    let si = src.info;
+    // Same layout: copy the pixels as they are, alpha and all.
+    let raw = si.bit_count == 32 && Masks::of(si).masks == m.masks;
     let mut row = vec![0u32; (w + pad).max(0) as usize];
     let mut scratch = Vec::new();
     for (i, y) in (src_rect.top..src_rect.bottom).enumerate() {
-        src_row_to_8888(src, src_rect.left, y, &mut row[..w as usize], &mut scratch);
+        let px = &mut row[..w as usize];
+        if raw {
+            src.read32(src_rect.left, y, px);
+        } else {
+            src_row_to_8888(src, src_rect.left, y, px, &mut scratch);
+            if !dst.is_8888() {
+                px.iter_mut().for_each(|p| *p = m.encode_rgb(*p));
+            }
+        }
         dst.write32(0, i as i32, &row);
     }
 }
 
 pub fn mask_rect(dst: &Dib, rc: &RECT, src: &Dib, origin: &POINT, rop: u32) {
-    let colors = [0, 1].map(|k| src.colors.get(k).map_or(0, rgbquad_to_8888));
+    let m = Masks::of(dst.info);
+    let colors = [0, 1].map(|k| {
+        src.colors.get(k).map_or(0, |q| {
+            m.encode(q.rgbRed as u32, q.rgbGreen as u32, q.rgbBlue as u32)
+        })
+    });
     let w = width(rc);
     let mut bytes = Vec::new();
     let mut rows = Rows::default();
@@ -431,6 +450,138 @@ pub fn draw_subpixel_glyph(
         for (p, &a) in d.iter_mut().zip(g.iter()) {
             if a != 0 {
                 *p = blend_subpixel(*p, text, a, ramp);
+            }
+        }
+        dst.write32(rc.left, rc.top + i, d);
+    }
+}
+
+/// blend_rects_32: AlphaBlend onto a 32-bpp DIB with arbitrary masks.
+pub fn blend_rects_masks(
+    dst: &Dib,
+    rects: &[RECT],
+    src: &Dib,
+    offset: &POINT,
+    blend: &BLENDFUNCTION,
+) {
+    let m = Masks::of(dst.info);
+    let mut rows = Rows::default();
+    for rc in rects {
+        let (s, d) = rows.take(width(rc));
+        for y in rc.top..rc.bottom {
+            src.read32(rc.left + offset.x, y + offset.y, s);
+            dst.read32(rc.left, y, d);
+            for (dp, &sp) in d.iter_mut().zip(s.iter()) {
+                let rgb = m.decode(*dp);
+                let v = blend_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, sp, blend);
+                *dp = m.encode_rgb(v);
+            }
+            dst.write32(rc.left, y, d);
+        }
+    }
+}
+
+/// gradient_rect_32: as gradient_rect, without alpha, in the DIB's masks.
+pub fn gradient_rect_masks(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> bool {
+    let m = Masks::of(dib.info);
+    let px = |rgba: u32| m.encode_rgb(rgba & 0xffffff);
+    let w = width(rc);
+    let mut row = vec![0u32; w.max(0) as usize];
+    match mode {
+        GRADIENT_FILL_RECT_H => {
+            let len = (v[1].x - v[0].x) as u32;
+            for (x, p) in row.iter_mut().enumerate() {
+                *p = px(gradient_rgb_8888(
+                    v,
+                    (rc.left + x as i32 - v[0].x) as u32,
+                    len,
+                ));
+            }
+            dib.write32(rc.left, rc.top, &row);
+            for y in rc.top + 1..rc.bottom {
+                dib.write32(rc.left, y, &row);
+            }
+        }
+        GRADIENT_FILL_RECT_V => {
+            let len = (v[1].y - v[0].y) as u32;
+            for y in rc.top..rc.bottom {
+                row.fill(px(gradient_rgb_8888(v, (y - v[0].y) as u32, len)));
+                dib.write32(rc.left, y, &row);
+            }
+        }
+        GRADIENT_FILL_TRIANGLE => {
+            let det = triangle_det(v);
+            if det == 0 {
+                return false;
+            }
+            for y in rc.top..rc.bottom {
+                let (left, right) = triangle_coords(v, rc, y);
+                if right <= left {
+                    continue;
+                }
+                let seg = &mut row[..(right - left) as usize];
+                for (k, p) in seg.iter_mut().enumerate() {
+                    *p = px(gradient_triangle_8888(v, left + k as i32, y, det));
+                }
+                dib.write32(left, y, seg);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// draw_glyph_32: as draw_glyph, blending in the DIB's masks.
+pub fn draw_glyph_masks(
+    dst: &Dib,
+    rc: &RECT,
+    glyph: &Dib,
+    origin: &POINT,
+    text_pixel: u32,
+    ranges: &[intensity_range; 17],
+) {
+    let m = Masks::of(dst.info);
+    let text = m.decode(text_pixel);
+    let w = width(rc);
+    let mut rows = Rows::default();
+    let (d, _) = rows.take(w);
+    let mut g = Vec::new();
+    for i in 0..rc.bottom - rc.top {
+        glyph.read_pixel_bytes(origin.x, origin.y + i, w, &mut g);
+        dst.read32(rc.left, rc.top + i, d);
+        for (p, &a) in d.iter_mut().zip(g.iter()) {
+            if a <= 1 {
+                continue;
+            }
+            *p = if a >= 16 {
+                text_pixel
+            } else {
+                m.encode_rgb(aa_rgb(m.decode(*p), text, &ranges[a as usize]))
+            };
+        }
+        dst.write32(rc.left, rc.top + i, d);
+    }
+}
+
+/// draw_subpixel_glyph_32: as draw_subpixel_glyph, in the DIB's masks.
+pub fn draw_subpixel_glyph_masks(
+    dst: &Dib,
+    rc: &RECT,
+    glyph: &Dib,
+    origin: &POINT,
+    text_pixel: u32,
+    ramp: Option<&font_gamma_ramp>,
+) {
+    let m = Masks::of(dst.info);
+    let text = m.decode(text_pixel);
+    let mut rows = Rows::default();
+    let (d, g) = rows.take(width(rc));
+    for i in 0..rc.bottom - rc.top {
+        glyph.read32(origin.x, origin.y + i, g);
+        dst.read32(rc.left, rc.top + i, d);
+        for (p, &a) in d.iter_mut().zip(g.iter()) {
+            if a != 0 {
+                *p = m.encode_rgb(blend_subpixel(m.decode(*p), text, a, ramp));
             }
         }
         dst.write32(rc.left, rc.top + i, d);
@@ -582,7 +733,8 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
     };
 
     let clampf = |v: f32, lo: i32, hi: i32| (hi as f32).min(v).max(lo as f32);
-    let chan = |p: u32, s: u32| ((p >> s) & 0xff) as u8;
+    let (sm, dm) = (Masks::of(src.info), Masks::of(dst.info));
+    let chan = |p: u32, s: u32| ((sm.decode(p) >> s) & 0xff) as u8;
     let mut out = vec![0u32; dst_w.max(0) as usize];
     let mut fy = start_y as f32;
     for dy in 0..dst_h {
@@ -608,7 +760,7 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
                     ddy,
                 ) as u32
             };
-            *p = ch(16) << 16 | ch(8) << 8 | ch(0);
+            *p = dm.encode(ch(16), ch(8), ch(0));
             fx += inc_x;
         }
         // The C code offsets the destination rectangle to the origin.

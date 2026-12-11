@@ -214,7 +214,7 @@ typedef struct primitive_funcs
 } primitive_funcs;
 
 extern primitive_funcs funcs_8888;
-extern const primitive_funcs funcs_32;
+extern primitive_funcs funcs_32;
 extern const primitive_funcs funcs_24;
 extern const primitive_funcs funcs_555;
 extern const primitive_funcs funcs_16;
