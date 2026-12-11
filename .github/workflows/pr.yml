@@ -162,12 +162,14 @@ jobs:
         run: base-src/ci/build/xorg-dummy.sh :0 && base-src/ci/build/xorg-dummy.sh :1
       - name: Compare with main and confirm
         if: steps.base.outputs.bootstrap != '1'
-        working-directory: base-src/ci/winetest-runner
         run: |
+          args=("$GITHUB_WORKSPACE/dl/baseline/baseline.json" "$GITHUB_WORKSPACE/records" "$RUNNER_TEMP/base" "$RUNNER_TEMP/pr" "$RUNNER_TEMP/wtgate")
+          if [ -x base-src/ci/gate-check.sh ]; then
+            exec base-src/ci/gate-check.sh "${args[@]}"
+          fi
+          # Base predates ci/gate-check.sh (only main at 13277b5): its rules, inline.
+          cd base-src/ci/winetest-runner
           export WINETEST_TREE="$RUNNER_TEMP/pr" WINETEST_DISPLAY=:0 WTGATE_BASE_DISPLAY=:1
-          . ../wine-env.sh
-          cargo run -q --locked --release --bin wtgate -- check \
-            --baseline "$GITHUB_WORKSPACE/dl/baseline/baseline.json" \
-            --records "$GITHUB_WORKSPACE/records" \
-            --base-tree "$RUNNER_TEMP/base" --pr-tree "$RUNNER_TEMP/pr" \
-            --budget-secs 2700 --scratch "$RUNNER_TEMP/wtgate"
+          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+          cargo run -q --locked --release --bin wtgate -- check --baseline "${args[0]}" --records "${args[1]}" \
+            --base-tree "${args[2]}" --pr-tree "${args[3]}" --budget-secs 2700 --scratch "${args[4]}"
