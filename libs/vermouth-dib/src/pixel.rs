@@ -264,7 +264,7 @@ pub fn triangle_coords(v: &[TRIVERTEX], rc: &RECT, y: i32) -> (i32, i32) {
 
 /// triangle_weights(): the barycentric weights of (x, y) for vertices 0 and
 /// 1, computed in int and widened, as the C code does.
-fn triangle_weights(v: &[TRIVERTEX], x: i32, y: i32) -> (i64, i64) {
+pub fn triangle_weights(v: &[TRIVERTEX], x: i32, y: i32) -> (i64, i64) {
     let l1 = (v[1].y - v[2].y)
         .wrapping_mul(x.wrapping_sub(v[2].x))
         .wrapping_sub((v[1].x - v[2].x).wrapping_mul(y.wrapping_sub(v[2].y))) as i64;
@@ -276,7 +276,7 @@ fn triangle_weights(v: &[TRIVERTEX], x: i32, y: i32) -> (i64, i64) {
 
 /// One triangle gradient channel, before the final division.
 #[inline]
-fn triangle_channel(c: [u16; 3], l1: i64, l2: i64, det: i64) -> i64 {
+pub fn triangle_channel(c: [u16; 3], l1: i64, l2: i64, det: i64) -> i64 {
     (c[0] as i64 * l1 + c[1] as i64 * l2 + c[2] as i64 * (det - l1 - l2)) / det
 }
 

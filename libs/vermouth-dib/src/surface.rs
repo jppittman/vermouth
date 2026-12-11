@@ -101,12 +101,24 @@ impl Surface {
         }
     }
 
-    /// Reads `out.len()` pixels of `bpp` bits (16, 24 or 32) starting at
-    /// pixel `x` of row `row`, each as its little-endian value.
+    /// Copies `data` to `byte` bytes into row `row`.
+    pub fn write_bytes(&self, row: i32, byte: isize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let off = self.at(row, byte, data.len());
+        // SAFETY: as in read_bytes.
+        unsafe { ptr::copy(data.as_ptr(), self.base.offset(off), data.len()) }
+    }
+
+    /// Reads `out.len()` pixels of `bpp` bits (1, 4, 8, 16, 24 or 32)
+    /// starting at pixel `x` of row `row`. Pixels of 16 bits and more are
+    /// little-endian values; smaller ones are packed from the high bits of
+    /// each byte, as DIBs store them.
     pub fn read_px(&self, row: i32, x: i32, bpp: i32, out: &mut [u32]) {
         match bpp {
             32 => self.read32(row, x, out),
-            24 | 16 => {
+            24 | 16 | 8 => {
                 let n = (bpp / 8) as usize;
                 let mut bytes = vec![0u8; out.len() * n];
                 self.read_bytes(row, x as isize * n as isize, &mut bytes);
@@ -114,27 +126,63 @@ impl Surface {
                     *p = c.iter().rev().fold(0, |v, &b| v << 8 | b as u32);
                 }
             }
+            4 | 1 => {
+                let Some((first, bytes)) = self.packed(row, x, bpp, out.len()) else {
+                    return;
+                };
+                let bpp = bpp as usize;
+                let mask = (1u32 << bpp) - 1;
+                for (k, p) in out.iter_mut().enumerate() {
+                    let bit = first + k * bpp;
+                    *p = (bytes[bit / 8] as u32 >> (8 - bpp - bit % 8)) & mask;
+                }
+            }
             _ => panic!("unsupported depth {bpp}"),
         }
     }
 
-    /// Writes `data` as pixels of `bpp` bits (16, 24 or 32) starting at
-    /// pixel `x` of row `row`, dropping the bits above the depth.
+    /// The bytes holding `n` packed pixels from pixel `x`, and the bit
+    /// within the first byte where pixel `x` starts.
+    fn packed(&self, row: i32, x: i32, bpp: i32, n: usize) -> Option<(usize, Vec<u8>)> {
+        if n == 0 {
+            return None;
+        }
+        let start = x as i64 * bpp as i64;
+        let first = start.div_euclid(8);
+        let end = (start + n as i64 * bpp as i64 + 7).div_euclid(8);
+        let mut bytes = vec![0u8; (end - first) as usize];
+        self.read_bytes(row, first as isize, &mut bytes);
+        Some((start.rem_euclid(8) as usize, bytes))
+    }
+
+    /// Writes `data` as pixels of `bpp` bits (1, 4, 8, 16, 24 or 32)
+    /// starting at pixel `x` of row `row`, dropping the bits above the
+    /// depth. Packed pixels leave their neighbours in the same bytes alone.
     pub fn write_px(&self, row: i32, x: i32, bpp: i32, data: &[u32]) {
         match bpp {
             32 => self.write32(row, x, data),
-            24 | 16 => {
-                if data.is_empty() {
-                    return;
-                }
+            24 | 16 | 8 => {
                 let n = (bpp / 8) as usize;
                 let bytes: Vec<u8> = data
                     .iter()
                     .flat_map(|p| p.to_le_bytes().into_iter().take(n))
                     .collect();
-                let off = self.at(row, x as isize * n as isize, bytes.len());
-                // SAFETY: as in read_bytes.
-                unsafe { ptr::copy(bytes.as_ptr(), self.base.offset(off), bytes.len()) }
+                self.write_bytes(row, x as isize * n as isize, &bytes);
+            }
+            4 | 1 => {
+                let Some((first, mut bytes)) = self.packed(row, x, bpp, data.len()) else {
+                    return;
+                };
+                let bpp = bpp as usize;
+                let mask = (1u8 << bpp) - 1;
+                for (k, &p) in data.iter().enumerate() {
+                    let bit = first + k * bpp;
+                    let shift = 8 - bpp - bit % 8;
+                    let b = &mut bytes[bit / 8];
+                    *b = (*b & !(mask << shift)) | ((p as u8 & mask) << shift);
+                }
+                let start = (x as i64 * bpp as i64).div_euclid(8);
+                self.write_bytes(row, start as isize, &bytes);
             }
             _ => panic!("unsupported depth {bpp}"),
         }
@@ -199,5 +247,23 @@ mod tests {
         assert_eq!(&mem[10..12], &[0x34, 0x12]);
         s.read_px(0, 5, 16, &mut out[..1]);
         assert_eq!(out[0], 0x1234);
+    }
+
+    #[test]
+    fn packed_depths_keep_neighbours() {
+        let mut mem = vec![0xa5u8, 0x5a, 0xff, 0];
+        let s = unsafe { Surface::new(mem.as_mut_ptr(), 4, 1) };
+        // 4 bpp: pixel 1 is the low nibble of byte 0; pixels 3-4 straddle.
+        s.write_px(0, 1, 4, &[0x3]);
+        s.write_px(0, 3, 4, &[0xc, 0x1]);
+        assert_eq!(&mem[..3], &[0xa3, 0x5c, 0x1f]);
+        let mut out = [0; 3];
+        s.read_px(0, 1, 4, &mut out);
+        assert_eq!(out, [0x3, 0x5, 0xc]);
+        // 1 bpp: bits 6..10 span bytes 0 and 1.
+        s.write_px(0, 6, 1, &[0, 1, 0, 1]);
+        assert_eq!(&mem[..2], &[0xa1, 0x5c]);
+        s.read_px(0, 6, 1, &mut out);
+        assert_eq!(out, [0, 1, 0]);
     }
 }
