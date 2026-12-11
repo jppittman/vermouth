@@ -1,4 +1,4 @@
-//! The 32-bpp BGRA (funcs_8888) primitives of the DIB engine.
+//! The direct-colour (16, 24 and 32 bpp) primitives of the DIB engine.
 //!
 //! Each function is a port of its namesake in
 //! dlls/win32u/dibdrv/primitives.c and produces the same pixels. Coordinates
@@ -28,20 +28,27 @@ impl Dib<'_> {
         self.info.rect.left + x
     }
 
-    pub fn read32(&self, x: i32, y: i32, out: &mut [u32]) {
-        self.surf.read32(self.row(y), self.col(x), out)
+    /// Reads pixels `x..x + out.len()` of row `y`, each as its raw value.
+    pub fn read(&self, x: i32, y: i32, out: &mut [u32]) {
+        let bpp = self.info.bit_count;
+        self.surf.read_px(self.row(y), self.col(x), bpp, out)
     }
 
-    pub fn write32(&self, x: i32, y: i32, data: &[u32]) {
-        self.surf.write32(self.row(y), self.col(x), data)
+    /// Writes raw pixel values from pixel `x` of row `y`, truncated to the
+    /// DIB's depth.
+    pub fn write(&self, x: i32, y: i32, data: &[u32]) {
+        let bpp = self.info.bit_count;
+        self.surf.write_px(self.row(y), self.col(x), bpp, data)
     }
 
-    pub fn get32(&self, x: i32, y: i32) -> u32 {
-        self.surf.get32(self.row(y), self.col(x))
+    pub fn get(&self, x: i32, y: i32) -> u32 {
+        let mut v = [0];
+        self.read(x, y, &mut v);
+        v[0]
     }
 
-    pub fn set32(&self, x: i32, y: i32, v: u32) {
-        self.surf.set32(self.row(y), self.col(x), v)
+    pub fn set(&self, x: i32, y: i32, v: u32) {
+        self.write(x, y, &[v])
     }
 
     /// Reads the bytes holding pixels `x..x + n` of row `y` for this DIB's
@@ -99,12 +106,12 @@ pub fn solid_rects(dib: &Dib, rects: &[RECT], and: u32, xor: u32) {
         let (row, _) = rows.take(width(rc));
         for y in rc.top..rc.bottom {
             if and != 0 {
-                dib.read32(rc.left, y, row);
+                dib.read(rc.left, y, row);
                 row.iter_mut().for_each(|p| *p = (*p & and) ^ xor);
             } else {
                 row.fill(xor);
             }
-            dib.write32(rc.left, y, row);
+            dib.write(rc.left, y, row);
         }
     }
 }
@@ -113,7 +120,7 @@ pub fn solid_line(dib: &Dib, start: &POINT, p: &line_params, and: u32, xor: u32)
     let (mut x, mut y) = (start.x, start.y);
     let mut err = p.err_start;
     for _ in 0..p.length {
-        dib.set32(x, y, (dib.get32(x, y) & and) ^ xor);
+        dib.set(x, y, (dib.get(x, y) & and) ^ xor);
         let minor = err + p.bias > 0;
         if minor {
             err += p.err_add_1;
@@ -151,6 +158,8 @@ pub struct Pattern {
     pub height: i32,
     pub and: Option<Surface>,
     pub xor: Surface,
+    /// The brush's depth, which is the destination's.
+    pub bpp: i32,
 }
 
 pub fn pattern_rects(dib: &Dib, rects: &[RECT], origin: &POINT, pat: &Pattern) {
@@ -167,10 +176,10 @@ pub fn pattern_rects(dib: &Dib, rects: &[RECT], origin: &POINT, pat: &Pattern) {
         let mut by = calc_offset(rc.top, pat.height, origin.y);
         let (row, _) = rows.take(width(rc));
         for y in rc.top..rc.bottom {
-            pat.xor.read32(by, 0, &mut xor_row);
+            pat.xor.read_px(by, 0, pat.bpp, &mut xor_row);
             if let Some(and) = &pat.and {
-                and.read32(by, 0, &mut and_row);
-                dib.read32(rc.left, y, row);
+                and.read_px(by, 0, pat.bpp, &mut and_row);
+                dib.read(rc.left, y, row);
                 for (i, p) in row.iter_mut().enumerate() {
                     let bx = (off_x as usize + i) % pat.width as usize;
                     *p = (*p & and_row[bx]) ^ xor_row[bx];
@@ -180,7 +189,7 @@ pub fn pattern_rects(dib: &Dib, rects: &[RECT], origin: &POINT, pat: &Pattern) {
                     *p = xor_row[(off_x as usize + i) % pat.width as usize];
                 }
             }
-            dib.write32(rc.left, y, row);
+            dib.write(rc.left, y, row);
             by += 1;
             if by == pat.height {
                 by = 0;
@@ -203,16 +212,16 @@ pub fn copy_rect(dst: &Dib, rc: &RECT, src: &Dib, origin: &POINT, rop: u32, over
         Box::new(0..h)
     };
     for i in order {
-        src.read32(origin.x, origin.y + i, s);
+        src.read(origin.x, origin.y + i, s);
         if rop == R2_COPYPEN {
-            dst.write32(rc.left, rc.top + i, s);
+            dst.write(rc.left, rc.top + i, s);
             continue;
         }
-        dst.read32(rc.left, rc.top + i, d);
+        dst.read(rc.left, rc.top + i, d);
         for (dp, sp) in d.iter_mut().zip(s.iter()) {
             *dp = rop2(rop, *dp, *sp);
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -223,7 +232,7 @@ fn src_row_to_8888(src: &Dib, x: i32, y: i32, out: &mut [u32], scratch: &mut Vec
     let n = out.len() as i32;
     match i.bit_count {
         32 => {
-            src.read32(x, y, out);
+            src.read(x, y, out);
             if !src.is_8888() {
                 for p in out.iter_mut() {
                     let v = *p;
@@ -280,28 +289,28 @@ fn rgbquad_to_8888(q: &RGBQUAD) -> u32 {
     (q.rgbRed as u32) << 16 | (q.rgbGreen as u32) << 8 | q.rgbBlue as u32
 }
 
-/// convert_to_8888 and convert_to_32: copies `src_rect` of any DIB into the
-/// top-left of a 32-bpp DIB, zero-padding each row to the DIB's width.
+/// convert_to_<format>: copies `src_rect` of any DIB into the top-left of a
+/// 16-, 24- or 32-bpp DIB, zero-padding each row to the DIB's width.
 pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT) {
     let w = width(src_rect);
     let pad = (dst.info.width - w).max(0);
     let m = Masks::of(dst.info);
     let si = src.info;
     // Same layout: copy the pixels as they are, alpha and all.
-    let raw = si.bit_count == 32 && Masks::of(si).masks == m.masks;
+    let raw = si.bit_count == dst.info.bit_count && Masks::of(si).masks == m.masks;
     let mut row = vec![0u32; (w + pad).max(0) as usize];
     let mut scratch = Vec::new();
     for (i, y) in (src_rect.top..src_rect.bottom).enumerate() {
         let px = &mut row[..w as usize];
         if raw {
-            src.read32(src_rect.left, y, px);
+            src.read(src_rect.left, y, px);
         } else {
             src_row_to_8888(src, src_rect.left, y, px, &mut scratch);
             if !dst.is_8888() {
                 px.iter_mut().for_each(|p| *p = m.encode_rgb(*p));
             }
         }
-        dst.write32(0, i as i32, &row);
+        dst.write(0, i as i32, &row);
     }
 }
 
@@ -324,13 +333,13 @@ pub fn mask_rect(dst: &Dib, rc: &RECT, src: &Dib, origin: &POINT, rop: u32) {
         bytes.resize((pos0 + w as usize).div_ceil(8), 0);
         src.surf
             .read_bytes(src.row(origin.y + i), first, &mut bytes);
-        dst.read32(rc.left, rc.top + i, d);
+        dst.read(rc.left, rc.top + i, d);
         for (k, p) in d.iter_mut().enumerate() {
             let pos = pos0 + k;
             let bit = (bytes[pos / 8] >> (7 - pos % 8)) & 1;
             *p = rop2(rop, *p, colors[bit as usize]);
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -340,8 +349,8 @@ pub fn blend_rects(dst: &Dib, rects: &[RECT], src: &Dib, offset: &POINT, blend: 
     for rc in rects {
         let (s, d) = rows.take(width(rc));
         for y in rc.top..rc.bottom {
-            src.read32(rc.left + offset.x, y + offset.y, s);
-            dst.read32(rc.left, y, d);
+            src.read(rc.left + offset.x, y + offset.y, s);
+            dst.read(rc.left, y, d);
             for (dp, &sp) in d.iter_mut().zip(s.iter()) {
                 *dp = if blend.AlphaFormat as u32 & AC_SRC_ALPHA != 0 {
                     if alpha == 255 {
@@ -355,7 +364,7 @@ pub fn blend_rects(dst: &Dib, rects: &[RECT], src: &Dib, offset: &POINT, blend: 
                     blend_argb_no_src_alpha(*dp, sp, alpha)
                 };
             }
-            dst.write32(rc.left, y, d);
+            dst.write(rc.left, y, d);
         }
     }
 }
@@ -371,16 +380,16 @@ pub fn gradient_rect(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> bool {
             }
             // Like the C code, the first row is written even for an empty
             // rectangle.
-            dib.write32(rc.left, rc.top, &row);
+            dib.write(rc.left, rc.top, &row);
             for y in rc.top + 1..rc.bottom {
-                dib.write32(rc.left, y, &row);
+                dib.write(rc.left, y, &row);
             }
         }
         GRADIENT_FILL_RECT_V => {
             let len = (v[1].y - v[0].y) as u32;
             for y in rc.top..rc.bottom {
                 row.fill(gradient_rgb_8888(v, (y - v[0].y) as u32, len));
-                dib.write32(rc.left, y, &row);
+                dib.write(rc.left, y, &row);
             }
         }
         GRADIENT_FILL_TRIANGLE => {
@@ -397,7 +406,7 @@ pub fn gradient_rect(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> bool {
                 for (k, p) in seg.iter_mut().enumerate() {
                     *p = gradient_triangle_8888(v, left + k as i32, y, det);
                 }
-                dib.write32(left, y, seg);
+                dib.write(left, y, seg);
             }
         }
         _ => {}
@@ -419,7 +428,7 @@ pub fn draw_glyph(
     let mut g = Vec::new();
     for i in 0..rc.bottom - rc.top {
         glyph.read_pixel_bytes(origin.x, origin.y + i, w, &mut g);
-        dst.read32(rc.left, rc.top + i, d);
+        dst.read(rc.left, rc.top + i, d);
         for (p, &a) in d.iter_mut().zip(g.iter()) {
             if a <= 1 {
                 continue;
@@ -430,7 +439,7 @@ pub fn draw_glyph(
                 aa_rgb(*p, text, &ranges[a as usize])
             };
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -445,14 +454,14 @@ pub fn draw_subpixel_glyph(
     let mut rows = Rows::default();
     let (d, g) = rows.take(width(rc));
     for i in 0..rc.bottom - rc.top {
-        glyph.read32(origin.x, origin.y + i, g);
-        dst.read32(rc.left, rc.top + i, d);
+        glyph.read(origin.x, origin.y + i, g);
+        dst.read(rc.left, rc.top + i, d);
         for (p, &a) in d.iter_mut().zip(g.iter()) {
             if a != 0 {
                 *p = blend_subpixel(*p, text, a, ramp);
             }
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -469,14 +478,14 @@ pub fn blend_rects_masks(
     for rc in rects {
         let (s, d) = rows.take(width(rc));
         for y in rc.top..rc.bottom {
-            src.read32(rc.left + offset.x, y + offset.y, s);
-            dst.read32(rc.left, y, d);
+            src.read(rc.left + offset.x, y + offset.y, s);
+            dst.read(rc.left, y, d);
             for (dp, &sp) in d.iter_mut().zip(s.iter()) {
                 let rgb = m.decode(*dp);
                 let v = blend_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, sp, blend);
                 *dp = m.encode_rgb(v);
             }
-            dst.write32(rc.left, y, d);
+            dst.write(rc.left, y, d);
         }
     }
 }
@@ -497,16 +506,16 @@ pub fn gradient_rect_masks(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> 
                     len,
                 ));
             }
-            dib.write32(rc.left, rc.top, &row);
+            dib.write(rc.left, rc.top, &row);
             for y in rc.top + 1..rc.bottom {
-                dib.write32(rc.left, y, &row);
+                dib.write(rc.left, y, &row);
             }
         }
         GRADIENT_FILL_RECT_V => {
             let len = (v[1].y - v[0].y) as u32;
             for y in rc.top..rc.bottom {
                 row.fill(px(gradient_rgb_8888(v, (y - v[0].y) as u32, len)));
-                dib.write32(rc.left, y, &row);
+                dib.write(rc.left, y, &row);
             }
         }
         GRADIENT_FILL_TRIANGLE => {
@@ -523,7 +532,74 @@ pub fn gradient_rect_masks(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> 
                 for (k, p) in seg.iter_mut().enumerate() {
                     *p = px(gradient_triangle_8888(v, left + k as i32, y, det));
                 }
-                dib.write32(left, y, seg);
+                dib.write(left, y, seg);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// gradient_rect_555 and gradient_rect_16: gradients dithered to 555, then
+/// widened into the DIB's masks for non-555 layouts.
+pub fn gradient_rect_dither(dib: &Dib, rc: &RECT, v: &[TRIVERTEX], mode: u32) -> bool {
+    let is_555 = dib.is_555();
+    let m = Masks::of(dib.info);
+    let px = |p: u32| {
+        if is_555 {
+            p
+        } else {
+            m.encode_rgb(Masks::RGB555.decode(p))
+        }
+    };
+    let w = width(rc);
+    let mut row = vec![0u32; w.max(0) as usize];
+    match mode {
+        GRADIENT_FILL_RECT_H => {
+            let len = (v[1].x - v[0].x) as u32;
+            // The C code computes four rows and copies them down; the
+            // dither repeats every four rows, so computing each is the same.
+            for y in rc.top..rc.bottom {
+                for (k, p) in row.iter_mut().enumerate() {
+                    let x = rc.left + k as i32;
+                    *p = px(gradient_rgb_555(
+                        v,
+                        (x - v[0].x) as u32,
+                        len,
+                        x as u32,
+                        y as u32,
+                    ));
+                }
+                dib.write(rc.left, y, &row);
+            }
+        }
+        GRADIENT_FILL_RECT_V => {
+            let len = (v[1].y - v[0].y) as u32;
+            for y in rc.top..rc.bottom {
+                let pos = (y - v[0].y) as u32;
+                let values: [u32; 4] =
+                    std::array::from_fn(|x| px(gradient_rgb_555(v, pos, len, x as u32, y as u32)));
+                for (k, p) in row.iter_mut().enumerate() {
+                    *p = values[((rc.left + k as i32) as u32 % 4) as usize];
+                }
+                dib.write(rc.left, y, &row);
+            }
+        }
+        GRADIENT_FILL_TRIANGLE => {
+            let det = triangle_det(v);
+            if det == 0 {
+                return false;
+            }
+            for y in rc.top..rc.bottom {
+                let (left, right) = triangle_coords(v, rc, y);
+                if right <= left {
+                    continue;
+                }
+                let seg = &mut row[..(right - left) as usize];
+                for (k, p) in seg.iter_mut().enumerate() {
+                    *p = px(gradient_triangle_555(v, left + k as i32, y, det));
+                }
+                dib.write(left, y, seg);
             }
         }
         _ => {}
@@ -548,7 +624,7 @@ pub fn draw_glyph_masks(
     let mut g = Vec::new();
     for i in 0..rc.bottom - rc.top {
         glyph.read_pixel_bytes(origin.x, origin.y + i, w, &mut g);
-        dst.read32(rc.left, rc.top + i, d);
+        dst.read(rc.left, rc.top + i, d);
         for (p, &a) in d.iter_mut().zip(g.iter()) {
             if a <= 1 {
                 continue;
@@ -559,7 +635,7 @@ pub fn draw_glyph_masks(
                 m.encode_rgb(aa_rgb(m.decode(*p), text, &ranges[a as usize]))
             };
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -577,14 +653,14 @@ pub fn draw_subpixel_glyph_masks(
     let mut rows = Rows::default();
     let (d, g) = rows.take(width(rc));
     for i in 0..rc.bottom - rc.top {
-        glyph.read32(origin.x, origin.y + i, g);
-        dst.read32(rc.left, rc.top + i, d);
+        glyph.read(origin.x, origin.y + i, g);
+        dst.read(rc.left, rc.top + i, d);
         for (p, &a) in d.iter_mut().zip(g.iter()) {
             if a != 0 {
                 *p = m.encode_rgb(blend_subpixel(m.decode(*p), text, a, ramp));
             }
         }
-        dst.write32(rc.left, rc.top + i, d);
+        dst.write(rc.left, rc.top + i, d);
     }
 }
 
@@ -592,6 +668,7 @@ pub fn draw_subpixel_glyph_masks(
 pub fn create_rop_masks(
     and: &Surface,
     xor: &Surface,
+    bpp: i32,
     hatch: &[u8; 8],
     fg: &rop_mask,
     bg: &rop_mask,
@@ -600,8 +677,8 @@ pub fn create_rop_masks(
         let pick = |x: usize| bits & (0x80 >> x) != 0;
         let a: [u32; 8] = std::array::from_fn(|x| if pick(x) { fg.and } else { bg.and });
         let o: [u32; 8] = std::array::from_fn(|x| if pick(x) { fg.xor } else { bg.xor });
-        and.write32(y as i32, 0, &a);
-        xor.write32(y as i32, 0, &o);
+        and.write_px(y as i32, 0, bpp, &a);
+        xor.write_px(y as i32, 0, bpp, &o);
     }
 }
 
@@ -620,13 +697,13 @@ pub fn stretch_row(
     let copy = mode as u32 == STRETCH_DELETESCANS || !keep_dst;
     let rop = stretch_rop(mode);
     for _ in 0..p.length {
-        let s = src.get32(sx, sy);
+        let s = src.get(sx, sy);
         let v = if copy {
             s
         } else {
-            rop2(rop, dst.get32(dx, dy), s)
+            rop2(rop, dst.get(dx, dy), s)
         };
-        dst.set32(dx, dy, v);
+        dst.set(dx, dy, v);
         dx += p.dst_inc;
         if err > 0 {
             sx += p.src_inc;
@@ -658,14 +735,14 @@ pub fn shrink_row(
     };
     let mut new_pix = true;
     for _ in 0..p.length {
-        let s = src.get32(sx, sy);
+        let s = src.get(sx, sy);
         if delete {
-            dst.set32(dx, dy, s);
+            dst.set(dx, dy, s);
         } else {
             if new_pix && !keep_dst {
-                dst.set32(dx, dy, init);
+                dst.set(dx, dy, init);
             }
-            dst.set32(dx, dy, rop2(rop, dst.get32(dx, dy), s));
+            dst.set(dx, dy, rop2(rop, dst.get(dx, dy), s));
             new_pix = false;
         }
         sx += p.src_inc;
@@ -748,8 +825,8 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
             let x0 = fx as i32;
             let x1 = (x0 + 1).clamp(src_rect.left, src_rect.right - 1);
             let ddx = fx - x0 as f32;
-            let (c00, c01) = (src.get32(x0, y0), src.get32(x1, y0));
-            let (c10, c11) = (src.get32(x0, y1), src.get32(x1, y1));
+            let (c00, c01) = (src.get(x0, y0), src.get(x1, y0));
+            let (c10, c11) = (src.get(x0, y1), src.get(x1, y1));
             let ch = |s| {
                 bilinear(
                     chan(c00, s),
@@ -764,7 +841,7 @@ pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
             fx += inc_x;
         }
         // The C code offsets the destination rectangle to the origin.
-        dst.write32(0, dy, &out);
+        dst.write(0, dy, &out);
         fy += inc_y;
     }
 }
@@ -870,6 +947,54 @@ mod tests {
         ];
         convert_to(&dib(&di, &[]), &dib(&si, &table), &rect(0, 0, 4, 1));
         assert_eq!(dst, vec![1, 0x20000, 0x20000, 1, 0, 0]);
+    }
+
+    #[test]
+    fn solid_rects_at_24_and_16_bpp() {
+        // 24 bpp: 3 pixels in a 12-byte row; fill the middle one.
+        let mut mem = vec![0x0101_0101u32; 3];
+        let i = info(&mut mem, 3, 1, 24);
+        solid_rects(&dib(&i, &[]), &[rect(1, 0, 2, 1)], 0, 0xff_aabbcc);
+        let bytes: Vec<u8> = mem.iter().flat_map(|p| p.to_le_bytes()).collect();
+        assert_eq!(&bytes[..9], &[1, 1, 1, 0xcc, 0xbb, 0xaa, 1, 1, 1]);
+        // 16 bpp: AND/XOR touches only its own two bytes.
+        let mut mem = vec![0x0101_0101u32; 1];
+        let i = info(&mut mem, 2, 1, 16);
+        solid_rects(&dib(&i, &[]), &[rect(1, 0, 2, 1)], 0xff00, 0x10);
+        assert_eq!(mem[0], 0x0110_0101);
+    }
+
+    #[test]
+    fn gradient_555_dithers_like_c() {
+        let mut mem = vec![0u32; 2];
+        let mut i = info(&mut mem, 4, 1, 16);
+        (i.red_mask, i.green_mask, i.blue_mask) = (0x7c00, 0x03e0, 0x001f);
+        (i.red_shift, i.green_shift, i.blue_shift) = (10, 5, 0);
+        (i.red_len, i.green_len, i.blue_len) = (5, 5, 5);
+        let v = [
+            TRIVERTEX {
+                x: 0,
+                y: 0,
+                Red: 0x8000,
+                ..Default::default()
+            },
+            TRIVERTEX {
+                x: 4,
+                y: 1,
+                Red: 0x8000,
+                ..Default::default()
+            },
+        ];
+        assert!(gradient_rect_dither(
+            &dib(&i, &[]),
+            &rect(0, 0, 4, 1),
+            &v,
+            GRADIENT_FILL_RECT_H
+        ));
+        // Red 0x8000 is 256 in 7.x fixed point; bayer row 0 is 0, 8, 2, 10,
+        // so (256 + d) / 16 is 16 everywhere but x = 1 and 3: 16 too.
+        let px: Vec<u32> = mem.iter().flat_map(|p| [p & 0xffff, p >> 16]).collect();
+        assert!(px.iter().all(|&p| p == 16 << 10), "{px:x?}");
     }
 
     #[test]

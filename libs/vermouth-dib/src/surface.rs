@@ -101,12 +101,53 @@ impl Surface {
         }
     }
 
+    /// Reads `out.len()` pixels of `bpp` bits (16, 24 or 32) starting at
+    /// pixel `x` of row `row`, each as its little-endian value.
+    pub fn read_px(&self, row: i32, x: i32, bpp: i32, out: &mut [u32]) {
+        match bpp {
+            32 => self.read32(row, x, out),
+            24 | 16 => {
+                let n = (bpp / 8) as usize;
+                let mut bytes = vec![0u8; out.len() * n];
+                self.read_bytes(row, x as isize * n as isize, &mut bytes);
+                for (p, c) in out.iter_mut().zip(bytes.chunks_exact(n)) {
+                    *p = c.iter().rev().fold(0, |v, &b| v << 8 | b as u32);
+                }
+            }
+            _ => panic!("unsupported depth {bpp}"),
+        }
+    }
+
+    /// Writes `data` as pixels of `bpp` bits (16, 24 or 32) starting at
+    /// pixel `x` of row `row`, dropping the bits above the depth.
+    pub fn write_px(&self, row: i32, x: i32, bpp: i32, data: &[u32]) {
+        match bpp {
+            32 => self.write32(row, x, data),
+            24 | 16 => {
+                if data.is_empty() {
+                    return;
+                }
+                let n = (bpp / 8) as usize;
+                let bytes: Vec<u8> = data
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes().into_iter().take(n))
+                    .collect();
+                let off = self.at(row, x as isize * n as isize, bytes.len());
+                // SAFETY: as in read_bytes.
+                unsafe { ptr::copy(bytes.as_ptr(), self.base.offset(off), bytes.len()) }
+            }
+            _ => panic!("unsupported depth {bpp}"),
+        }
+    }
+
+    #[cfg(test)]
     pub fn get32(&self, row: i32, x: i32) -> u32 {
         let mut v = [0];
         self.read32(row, x, &mut v);
         v[0]
     }
 
+    #[cfg(test)]
     pub fn set32(&self, row: i32, x: i32, v: u32) {
         self.write32(row, x, &[v]);
     }
@@ -143,5 +184,20 @@ mod tests {
         let s = unsafe { Surface::new(mem.as_mut_ptr(), 8, 2) };
         s.get32(1, 1);
         s.get32(1, 2);
+    }
+
+    #[test]
+    fn packed_depths_round_trip() {
+        let mut mem = vec![0u8; 12];
+        let s = unsafe { Surface::new(mem.as_mut_ptr(), 12, 1) };
+        s.write_px(0, 1, 24, &[0xff_112233, 0x445566]);
+        assert_eq!(&mem[3..9], &[0x33, 0x22, 0x11, 0x66, 0x55, 0x44]);
+        let mut out = [0; 2];
+        s.read_px(0, 1, 24, &mut out);
+        assert_eq!(out, [0x112233, 0x445566]);
+        s.write_px(0, 5, 16, &[0xabcd_1234]);
+        assert_eq!(&mem[10..12], &[0x34, 0x12]);
+        s.read_px(0, 5, 16, &mut out[..1]);
+        assert_eq!(out[0], 0x1234);
     }
 }

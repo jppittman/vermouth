@@ -80,8 +80,8 @@ pub fn put_field(field: u32, shift: i32, len: i32) -> u32 {
     }
 }
 
-/// The colour layout of a 16- or 32-bpp DIB: where its red, green and blue
-/// fields are.
+/// The colour layout of a 16-, 24- or 32-bpp DIB: where its red, green and
+/// blue fields are.
 #[derive(Clone, Copy, Debug)]
 pub struct Masks {
     pub masks: [u32; 3],
@@ -90,7 +90,25 @@ pub struct Masks {
 }
 
 impl Masks {
+    /// 0x00RRGGBB, the layout of 24-bpp pixels read as little-endian values.
+    pub const RGB888: Masks = Masks {
+        masks: [0xff0000, 0x00ff00, 0x0000ff],
+        shift: [16, 8, 0],
+        len: [8, 8, 8],
+    };
+
+    /// 16-bpp BI_RGB.
+    pub const RGB555: Masks = Masks {
+        masks: [0x7c00, 0x03e0, 0x001f],
+        shift: [10, 5, 0],
+        len: [5, 5, 5],
+    };
+
     pub fn of(i: &dib_info) -> Masks {
+        // init_dib_info() sets no masks for 24 bpp; the bytes are B, G, R.
+        if i.bit_count == 24 {
+            return Masks::RGB888;
+        }
         Masks {
             masks: [i.red_mask, i.green_mask, i.blue_mask],
             shift: [i.red_shift, i.green_shift, i.blue_shift],
@@ -244,25 +262,71 @@ pub fn triangle_coords(v: &[TRIVERTEX], rc: &RECT, y: i32) -> (i32, i32) {
     (rc.left.max(x1.min(x2)), rc.right.min(x1.max(x2)))
 }
 
-/// A pixel of a triangle gradient, from barycentric weights.
-pub fn gradient_triangle_8888(v: &[TRIVERTEX], x: i32, y: i32, det: i32) -> u32 {
-    // The C code computes the weights in int and widens the results.
+/// triangle_weights(): the barycentric weights of (x, y) for vertices 0 and
+/// 1, computed in int and widened, as the C code does.
+fn triangle_weights(v: &[TRIVERTEX], x: i32, y: i32) -> (i64, i64) {
     let l1 = (v[1].y - v[2].y)
         .wrapping_mul(x.wrapping_sub(v[2].x))
         .wrapping_sub((v[1].x - v[2].x).wrapping_mul(y.wrapping_sub(v[2].y))) as i64;
     let l2 = (v[2].y - v[0].y)
         .wrapping_mul(x.wrapping_sub(v[2].x))
         .wrapping_sub((v[2].x - v[0].x).wrapping_mul(y.wrapping_sub(v[2].y))) as i64;
-    let det = det as i64;
-    let l3 = det - l1 - l2;
-    let ch = |c0: u16, c1: u16, c2: u16| -> u32 {
-        ((c0 as i64 * l1 + c1 as i64 * l2 + c2 as i64 * l3) / det / 256) as u8 as u32
-    };
-    let r = ch(v[0].Red, v[1].Red, v[2].Red);
-    let g = ch(v[0].Green, v[1].Green, v[2].Green);
-    let b = ch(v[0].Blue, v[1].Blue, v[2].Blue);
-    let a = ch(v[0].Alpha, v[1].Alpha, v[2].Alpha);
+    (l1, l2)
+}
+
+/// One triangle gradient channel, before the final division.
+#[inline]
+fn triangle_channel(c: [u16; 3], l1: i64, l2: i64, det: i64) -> i64 {
+    (c[0] as i64 * l1 + c[1] as i64 * l2 + c[2] as i64 * (det - l1 - l2)) / det
+}
+
+/// A pixel of a triangle gradient, from barycentric weights.
+pub fn gradient_triangle_8888(v: &[TRIVERTEX], x: i32, y: i32, det: i32) -> u32 {
+    let (l1, l2) = triangle_weights(v, x, y);
+    let ch = |c| (triangle_channel(c, l1, l2, det as i64) / 256) as u8 as u32;
+    let r = ch([v[0].Red, v[1].Red, v[2].Red]);
+    let g = ch([v[0].Green, v[1].Green, v[2].Green]);
+    let b = ch([v[0].Blue, v[1].Blue, v[2].Blue]);
+    let a = ch([v[0].Alpha, v[1].Alpha, v[2].Alpha]);
     a << 24 | r << 16 | g << 8 | b
+}
+
+const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+#[inline]
+fn bayer(x: u32, y: u32) -> u32 {
+    BAYER_4X4[(y % 4) as usize][(x % 4) as usize] as u32
+}
+
+/// A 7-bit channel plus dither, narrowed to 5 bits and clamped.
+#[inline]
+fn dither_5(c7: i32) -> u32 {
+    (c7 / 16).clamp(0, 31) as u32
+}
+
+/// gradient_rgb_555(): a dithered 555 pixel `pos` of `len` along a
+/// rectangle gradient, at (x, y).
+pub fn gradient_rgb_555(v: &[TRIVERTEX], pos: u32, len: u32, x: u32, y: u32) -> u32 {
+    let d = bayer(x, y);
+    let ch = |c0: u16, c1: u16| {
+        let c = (c0 as u32)
+            .wrapping_mul(len.wrapping_sub(pos))
+            .wrapping_add((c1 as u32).wrapping_mul(pos))
+            / len
+            / 128;
+        dither_5(c.wrapping_add(d) as i32)
+    };
+    ch(v[0].Red, v[1].Red) << 10 | ch(v[0].Green, v[1].Green) << 5 | ch(v[0].Blue, v[1].Blue)
+}
+
+/// gradient_triangle_555(): a dithered 555 pixel of a triangle gradient.
+pub fn gradient_triangle_555(v: &[TRIVERTEX], x: i32, y: i32, det: i32) -> u32 {
+    let (l1, l2) = triangle_weights(v, x, y);
+    let d = bayer(x as u32, y as u32) as i64;
+    let ch = |c| dither_5((triangle_channel(c, l1, l2, det as i64) / 128 + d) as i32);
+    ch([v[0].Red, v[1].Red, v[2].Red]) << 10
+        | ch([v[0].Green, v[1].Green, v[2].Green]) << 5
+        | ch([v[0].Blue, v[1].Blue, v[2].Blue])
 }
 
 /// One antialiased text channel (aa_color in the C code).
