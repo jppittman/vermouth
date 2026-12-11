@@ -1,9 +1,10 @@
-//! vermouth-dib: the DIB engine's 32-bpp BGRA primitives (dibdrv's
-//! `funcs_8888`) in Rust.
+//! vermouth-dib: the DIB engine's 32-bpp primitives (dibdrv's `funcs_8888`
+//! and `funcs_32`) in Rust.
 //!
-//! dlls/win32u/dibdrv/primitives.c fills `funcs_8888` with the
-//! `vermouth_dib_*_8888` functions below unless WINE_DIB_BACKEND=c. They take
-//! the same arguments as the C primitives (dibdrv.h, via bindgen). This file
+//! dlls/win32u/dibdrv/primitives.c fills `funcs_8888` and `funcs_32` (32 bpp
+//! with any colour masks) with the functions below unless
+//! WINE_DIB_BACKEND=c. Each `vermouth_dib_<name>` stands in for the C
+//! primitive `<name>` and takes the same arguments (dibdrv.h, via bindgen). This file
 //! is the FFI edge: it turns those pointers into [`prim::Dib`]s whose pixel
 //! memory is reached only through the bounds-checked [`surface::Surface`].
 //! A primitive that would step outside a bitmap panics, and the panic stops
@@ -80,7 +81,7 @@ unsafe fn rects<'a>(rc: *const RECT, num: c_int) -> &'a [RECT] {
 /// # Safety
 /// `dib` must be a valid 8888 dib_info and `rc` must hold `num` rectangles.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_solid_rects_8888(
+pub unsafe extern "C" fn vermouth_dib_solid_rects_32(
     dib: *const dib_info,
     num: c_int,
     rc: *const RECT,
@@ -95,7 +96,7 @@ pub unsafe extern "C" fn vermouth_dib_solid_rects_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_solid_line_8888(
+pub unsafe extern "C" fn vermouth_dib_solid_line_32(
     dib: *const dib_info,
     start: *const POINT,
     params: *const line_params,
@@ -111,7 +112,7 @@ pub unsafe extern "C" fn vermouth_dib_solid_line_8888(
 /// The pointers must be valid, as for the C primitive; `bits` must point to
 /// the brush's AND (optional) and XOR masks, laid out like `brush`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_pattern_rects_8888(
+pub unsafe extern "C" fn vermouth_dib_pattern_rects_32(
     dib: *const dib_info,
     num: c_int,
     rc: *const RECT,
@@ -135,7 +136,7 @@ pub unsafe extern "C" fn vermouth_dib_pattern_rects_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_copy_rect_8888(
+pub unsafe extern "C" fn vermouth_dib_copy_rect_32(
     dst: *const dib_info,
     rc: *const RECT,
     src: *const dib_info,
@@ -199,7 +200,7 @@ pub unsafe extern "C" fn vermouth_dib_gradient_rect_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive; `src` is 1 bpp.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_mask_rect_8888(
+pub unsafe extern "C" fn vermouth_dib_mask_rect_32(
     dst: *const dib_info,
     rc: *const RECT,
     src: *const dib_info,
@@ -248,7 +249,7 @@ pub unsafe extern "C" fn vermouth_dib_draw_subpixel_glyph_8888(
 /// # Safety
 /// `dib` must be valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_get_pixel_8888(
+pub unsafe extern "C" fn vermouth_dib_get_pixel_32(
     dib: *const dib_info,
     x: c_int,
     y: c_int,
@@ -257,12 +258,12 @@ pub unsafe extern "C" fn vermouth_dib_get_pixel_8888(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vermouth_dib_colorref_to_pixel_8888(_dib: *const dib_info, color: u32) -> u32 {
+pub extern "C" fn vermouth_dib_colorref_to_pixel_888(_dib: *const dib_info, color: u32) -> u32 {
     pixel::swap_rb(color)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vermouth_dib_pixel_to_colorref_8888(_dib: *const dib_info, pixel: u32) -> u32 {
+pub extern "C" fn vermouth_dib_pixel_to_colorref_888(_dib: *const dib_info, pixel: u32) -> u32 {
     pixel::swap_rb(pixel)
 }
 
@@ -283,7 +284,7 @@ pub unsafe extern "C" fn vermouth_dib_convert_to_8888(
 /// # Safety
 /// `hatch` must hold 8 bytes and `bits` two 8x8 masks laid out like `dib`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_create_rop_masks_8888(
+pub unsafe extern "C" fn vermouth_dib_create_rop_masks_32(
     dib: *const dib_info,
     hatch: *const u8,
     fg: *const rop_mask,
@@ -300,7 +301,7 @@ pub unsafe extern "C" fn vermouth_dib_create_rop_masks_8888(
 
 /// 8888 DIBs need no dithering.
 #[unsafe(no_mangle)]
-pub extern "C" fn vermouth_dib_create_dither_masks_8888(
+pub extern "C" fn vermouth_dib_create_dither_masks_null(
     _dib: *const dib_info,
     _rop2: c_int,
     _color: u32,
@@ -311,7 +312,7 @@ pub extern "C" fn vermouth_dib_create_dither_masks_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_stretch_row_8888(
+pub unsafe extern "C" fn vermouth_dib_stretch_row_32(
     dst: *const dib_info,
     dst_start: *const POINT,
     src: *const dib_info,
@@ -336,7 +337,7 @@ pub unsafe extern "C" fn vermouth_dib_stretch_row_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_shrink_row_8888(
+pub unsafe extern "C" fn vermouth_dib_shrink_row_32(
     dst: *const dib_info,
     dst_start: *const POINT,
     src: *const dib_info,
@@ -361,7 +362,7 @@ pub unsafe extern "C" fn vermouth_dib_shrink_row_8888(
 /// # Safety
 /// The pointers must be valid, as for the C primitive.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vermouth_dib_halftone_8888(
+pub unsafe extern "C" fn vermouth_dib_halftone_888(
     dst: *const dib_info,
     dst_coords: *const bitblt_coords,
     src: *const dib_info,
@@ -369,6 +370,124 @@ pub unsafe extern "C" fn vermouth_dib_halftone_8888(
 ) {
     guard((), || unsafe {
         prim::halftone(&dib(dst), &*dst_coords, &dib(src), &*src_coords)
+    })
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_convert_to_32(
+    dst: *mut dib_info,
+    src: *const dib_info,
+    src_rect: *const RECT,
+    dither: BOOL,
+) {
+    unsafe { vermouth_dib_convert_to_8888(dst, src, src_rect, dither) }
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_halftone_32(
+    dst: *const dib_info,
+    dst_coords: *const bitblt_coords,
+    src: *const dib_info,
+    src_coords: *const bitblt_coords,
+) {
+    unsafe { vermouth_dib_halftone_888(dst, dst_coords, src, src_coords) }
+}
+
+/// # Safety
+/// The pointers must be valid, as for the C primitive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_blend_rects_32(
+    dst: *const dib_info,
+    num: c_int,
+    rc: *const RECT,
+    src: *const dib_info,
+    offset: *const POINT,
+    blend: BLENDFUNCTION,
+) {
+    guard((), || unsafe {
+        prim::blend_rects_masks(&dib(dst), rects(rc, num), &dib(src), &*offset, &blend)
+    })
+}
+
+/// # Safety
+/// As for vermouth_dib_gradient_rect_8888.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_gradient_rect_32(
+    dib: *const dib_info,
+    rc: *const RECT,
+    v: *const TRIVERTEX,
+    mode: c_int,
+) -> BOOL {
+    guard(0, || unsafe {
+        let n = if mode as u32 == GRADIENT_FILL_TRIANGLE {
+            3
+        } else {
+            2
+        };
+        let v = slice::from_raw_parts(v, n);
+        prim::gradient_rect_masks(&self::dib(dib), &*rc, v, mode as u32) as BOOL
+    })
+}
+
+/// # Safety
+/// As for vermouth_dib_draw_glyph_8888.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_draw_glyph_32(
+    dst: *const dib_info,
+    rc: *const RECT,
+    glyph: *const dib_info,
+    origin: *const POINT,
+    text_pixel: u32,
+    ranges: *const intensity_range,
+) {
+    guard((), || unsafe {
+        let ranges = &*ranges.cast::<[intensity_range; 17]>();
+        prim::draw_glyph_masks(&dib(dst), &*rc, &dib(glyph), &*origin, text_pixel, ranges)
+    })
+}
+
+/// # Safety
+/// As for vermouth_dib_draw_subpixel_glyph_8888.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_draw_subpixel_glyph_32(
+    dst: *const dib_info,
+    rc: *const RECT,
+    glyph: *const dib_info,
+    origin: *const POINT,
+    text_pixel: u32,
+    gamma_ramp: *const font_gamma_ramp,
+) {
+    guard((), || unsafe {
+        let ramp = gamma_ramp.as_ref();
+        prim::draw_subpixel_glyph_masks(&dib(dst), &*rc, &dib(glyph), &*origin, text_pixel, ramp)
+    })
+}
+
+/// # Safety
+/// `dib` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_colorref_to_pixel_masks(
+    dib: *const dib_info,
+    color: u32,
+) -> u32 {
+    guard(0, || unsafe {
+        pixel::Masks::of(&*dib).encode(color, color >> 8, color >> 16)
+    })
+}
+
+/// # Safety
+/// `dib` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vermouth_dib_pixel_to_colorref_masks(
+    dib: *const dib_info,
+    pixel: u32,
+) -> u32 {
+    guard(0, || unsafe {
+        pixel::swap_rb(pixel::Masks::of(&*dib).decode(pixel))
     })
 }
 

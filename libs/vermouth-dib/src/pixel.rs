@@ -68,6 +68,80 @@ pub fn get_field(field: u32, shift: i32, len: i32) -> u32 {
     f | f.wrapping_shr(len as u32)
 }
 
+/// Narrows an 8-bit channel to the field of `len` bits at `shift`.
+#[inline]
+pub fn put_field(field: u32, shift: i32, len: i32) -> u32 {
+    let shift = shift - (8 - len);
+    let f = field & FIELD_MASKS[len.clamp(0, 32) as usize];
+    if shift < 0 {
+        f.wrapping_shr((-shift) as u32)
+    } else {
+        f.wrapping_shl(shift as u32)
+    }
+}
+
+/// The colour layout of a 16- or 32-bpp DIB: where its red, green and blue
+/// fields are.
+#[derive(Clone, Copy, Debug)]
+pub struct Masks {
+    pub masks: [u32; 3],
+    shift: [i32; 3],
+    len: [i32; 3],
+}
+
+impl Masks {
+    pub fn of(i: &dib_info) -> Masks {
+        Masks {
+            masks: [i.red_mask, i.green_mask, i.blue_mask],
+            shift: [i.red_shift, i.green_shift, i.blue_shift],
+            len: [i.red_len, i.green_len, i.blue_len],
+        }
+    }
+
+    /// A pixel as 0x00RRGGBB.
+    #[inline]
+    pub fn decode(&self, p: u32) -> u32 {
+        get_field(p, self.shift[0], self.len[0]) << 16
+            | get_field(p, self.shift[1], self.len[1]) << 8
+            | get_field(p, self.shift[2], self.len[2])
+    }
+
+    /// rgb_to_pixel_masks(): each argument's low 8 bits form a channel.
+    #[inline]
+    pub fn encode(&self, r: u32, g: u32, b: u32) -> u32 {
+        put_field(r, self.shift[0], self.len[0])
+            | put_field(g, self.shift[1], self.len[1])
+            | put_field(b, self.shift[2], self.len[2])
+    }
+
+    /// encode() of a 0x00RRGGBB value.
+    #[inline]
+    pub fn encode_rgb(&self, rgb: u32) -> u32 {
+        self.encode(rgb >> 16, rgb >> 8, rgb)
+    }
+}
+
+/// blend_rgb(): source over an RGB destination; returns 0x00RRGGBB, with
+/// carries between channels as in C.
+#[inline]
+pub fn blend_rgb(dst_r: u8, dst_g: u8, dst_b: u8, src: u32, blend: &BLENDFUNCTION) -> u32 {
+    let alpha = blend.SourceConstantAlpha as u32;
+    if blend.AlphaFormat as u32 & AC_SRC_ALPHA != 0 {
+        let scale = |c: u32| (((c & 0xff) * alpha + 127) / 255) & 0xff;
+        let (sb, sg, sr, a) = (
+            scale(src),
+            scale(src >> 8),
+            scale(src >> 16),
+            scale(src >> 24),
+        );
+        let inv = |c: u8| (c as u32 * (255 - a) + 127) / 255;
+        return (sb + inv(dst_b)) | (sg + inv(dst_g)) << 8 | (sr + inv(dst_r)) << 16;
+    }
+    blend_color(dst_b, src as u8, alpha) as u32
+        | (blend_color(dst_g, (src >> 8) as u8, alpha) as u32) << 8
+        | (blend_color(dst_r, (src >> 16) as u8, alpha) as u32) << 16
+}
+
 #[inline]
 pub fn blend_color(dst: u8, src: u8, alpha: u32) -> u8 {
     ((src as u32 * alpha + dst as u32 * (255 - alpha) + 127) / 255) as u8
@@ -272,6 +346,18 @@ mod tests {
             &[0, 0x80, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc, 0xfe, 0xff]
         );
         assert!(FIELD_MASKS[9..].iter().all(|&m| m == 0xff));
+    }
+
+    #[test]
+    fn fields_round_trip() {
+        // 565: 8-bit channels narrow and widen as the C code does.
+        let m = Masks {
+            masks: [0xf800, 0x07e0, 0x001f],
+            shift: [11, 5, 0],
+            len: [5, 6, 5],
+        };
+        assert_eq!(m.encode(0xff, 0x80, 0x08), 0xf800 | (0x20 << 5) | 0x01);
+        assert_eq!(m.decode(0xffff), 0xffffff);
     }
 
     #[test]
