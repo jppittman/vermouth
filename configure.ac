@@ -35,6 +35,7 @@ AC_ARG_WITH(ffmpeg,    AS_HELP_STRING([--without-ffmpeg],[do not use the FFmpeg 
 AC_ARG_WITH(fontconfig,AS_HELP_STRING([--without-fontconfig],[do not use fontconfig]))
 AC_ARG_WITH(freetype,  AS_HELP_STRING([--without-freetype],[do not use the FreeType library]))
 AC_ARG_WITH(vermouth-font, AS_HELP_STRING([--without-vermouth-font],[do not build the Rust font backend (needs cargo)]))
+AC_ARG_WITH(vermouth-bcrypt, AS_HELP_STRING([--without-vermouth-bcrypt],[do not build the Rust bcrypt crypto backend (needs cargo)]))
 AC_ARG_WITH(gettext,   AS_HELP_STRING([--without-gettext],[do not use gettext]))
 AC_ARG_WITH(gettextpo, AS_HELP_STRING([--with-gettextpo],[use the GetTextPO library to rebuild po files]),
             [if test "x$withval" = "xno"; then ac_cv_header_gettext_po_h=no; fi])
@@ -1697,6 +1698,36 @@ AC_SUBST(VERMOUTH_FONT_LIBS)
 WINE_WARNING_WITH(vermouth_font,[test "x$VERMOUTH_FONT_LIBS" = x],
                   [cargo not found, the Rust font backend won't be supported.],
                   [enable_vermouth_font])
+
+dnl **** Check for the vermouth-bcrypt Rust crypto backend ****
+if test "x$with_vermouth_bcrypt" != "xno"
+then
+    if test -z "$CARGO"
+    then
+        AC_CHECK_PROGS(CARGO,cargo,false)
+    fi
+    if test "x$CARGO" != xfalse
+    then
+        if test -z "$RUST_TARGET"
+        then
+            case "$host_cpu-$host_os" in
+              x86_64-darwin*)  RUST_TARGET=x86_64-apple-darwin ;;
+              aarch64-darwin*) RUST_TARGET=aarch64-apple-darwin ;;
+              x86_64-linux*)   RUST_TARGET=x86_64-unknown-linux-gnu ;;
+              aarch64-linux*)  RUST_TARGET=aarch64-unknown-linux-gnu ;;
+            esac
+        fi
+        case $host_os in
+          darwin*) VERMOUTH_BCRYPT_LIBS="-lvermouth_bcrypt -lSystem" ;;
+          *)       VERMOUTH_BCRYPT_LIBS="-lvermouth_bcrypt -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc" ;;
+        esac
+        AC_DEFINE(HAVE_VERMOUTH_BCRYPT, 1, [Define to 1 to use the vermouth-bcrypt Rust crypto backend.])
+    fi
+fi
+AC_SUBST(VERMOUTH_BCRYPT_LIBS)
+WINE_WARNING_WITH(vermouth_bcrypt,[test "x$VERMOUTH_BCRYPT_LIBS" = x],
+                  [cargo not found, the Rust bcrypt backend won't be supported.],
+                  [enable_vermouth_bcrypt])
 
 dnl **** Check for pthread functions ****
 WINE_CHECK_LIB_FUNCS(\
@@ -3571,6 +3602,7 @@ WINE_CONFIG_MAKEFILE(libs/strmiids)
 WINE_CONFIG_MAKEFILE(libs/tiff)
 WINE_CONFIG_MAKEFILE(libs/tomcrypt)
 WINE_CONFIG_MAKEFILE(libs/uuid)
+WINE_CONFIG_MAKEFILE(libs/vermouth-bcrypt)
 WINE_CONFIG_MAKEFILE(libs/vermouth-font)
 WINE_CONFIG_MAKEFILE(libs/vkd3d)
 WINE_CONFIG_MAKEFILE(libs/wbemuuid)
