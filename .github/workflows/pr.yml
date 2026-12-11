@@ -92,7 +92,10 @@ jobs:
           # while one is still going.
           ok=
           for i in $(seq 90); do
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$BASE&per_page=20" --jq '.workflow_runs')
+            # Unreadable (e.g. main.yml not on main yet) reads as "no runs";
+            # that is safe because the bootstrap check below still requires
+            # the base to predate the gate.
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$BASE&per_page=20" --jq '.workflow_runs' 2>/dev/null || echo '[]')
             for id in $(jq -r '.[].id' <<<"$runs"); do
               done_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
                 --jq '[.jobs[] | select(.name == "baseline" and .conclusion == "success")] | length')
