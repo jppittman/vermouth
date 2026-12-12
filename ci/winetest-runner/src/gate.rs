@@ -549,11 +549,11 @@ fn ln_fact(n: u32) -> f64 {
 }
 
 /// One replay: a whole shard run once on each build, the way the suite
-/// runs it (same test files side by side, one fresh prefix shared by all
-/// of them), one build after the other on the same machine.
+/// runs it (same test files one after another, one fresh prefix shared by
+/// all of them), one build after the other on the same machine.
 ///
 /// A candidate is never re-run on its own. What a test file does depends
-/// on what runs next to it and before it in the same prefix, so a re-run
+/// on what ran before it in the same prefix, so a re-run
 /// in isolation answers a different question: it cannot reproduce a
 /// failure that needs the neighbours (and so would clear a real
 /// regression), and it fails in ways the suite never does.

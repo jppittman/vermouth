@@ -1,15 +1,15 @@
 #!/bin/bash
-# ci/replay-shard.sh PR_TREE BASE_TREE OUT K/N PAIRS ID [OFFSET]
-# Replays shard K of N PAIRS times on each build, one build after the other,
+# ci/replay-shard.sh PR_TREE BASE_TREE OUT K PAIRS ID [OFFSET]
+# Replays shard K PAIRS times on each build, one build after the other,
 # leaving OUT/ID-p<i>/{pr,base}/ with one record per test file. The gate
 # settles its candidates with these (wtgate check --replays).
 #
 # A replay is the suite's own run of the shard, by the same script, at the
-# same scratch path, in a fresh prefix: a candidate was seen next to the
-# other test files of its shard, sharing their prefix and the machine, and
-# it has to be looked for there. Both builds run on this machine in turn,
-# and which goes first alternates (OFFSET shifts that), so neither gets the
-# quieter half.
+# same scratch path, in a fresh prefix: a candidate was seen after the
+# other test files of its shard, in the prefix they left, and it has to be
+# looked for there. Both builds run on this machine in turn, and which
+# goes first alternates (OFFSET shifts that), so neither gets the quieter
+# half.
 set -Eeuo pipefail
 pr=$1 base=$2 out=$3 part=$4 pairs=$5 id=$6 offset=${7:-0}
 here=$(cd "$(dirname "$0")" && pwd)

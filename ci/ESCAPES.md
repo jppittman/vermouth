@@ -45,6 +45,36 @@ quarantine list, no threshold tuned until the incident passes. A gate that
 blocks clean PRs gets re-run until green, and then it stops catching real
 ones.
 
+## How the suite is run
+
+One test file at a time: in name order, in one prefix per shard, on a
+machine doing nothing else. This is what Wine's tests are written for and
+how `winetest.exe` and Wine's own CI run them. The test files of a module
+create and delete the same registry key; files of different modules share
+the clipboard, the focus, the foreground window, local ports, the audio
+device and the CPU that every timing check measures. Side by side they
+fail in ways neither does alone, and which ones depends on what was
+scheduled together, which any change to how long a test takes changes.
+
+- **Nothing runs beside a test file.** The runner holds a lock for the
+  whole of each one (`run::run_alone`), whatever it is started with.
+  Speed comes from more shards on more machines (`ci/SHARDS`), never from
+  two test files on one machine.
+- **There is no list of test files that may or may not overlap.** A list
+  is a model of what tests share, it is wrong the day a test is added,
+  and it names tests. `fake_wine.rs` holds the runner and `nextest.toml`
+  to both points.
+- **Test files in a shard do share a prefix, one after another.** What an
+  earlier file leaves behind is part of what the suite tests, upstream
+  too, and it is the same on every run because the order is. A PR that
+  changes what a file leaves behind changes its successors, and is blamed
+  for it. A prefix per test file was considered and not done: it is not
+  how upstream runs, it starts every file with cold services, and it
+  would hide exactly that kind of regression.
+
+Do not "fix" a slow suite by running test files side by side again, in
+whole or for a list of "safe" modules. That is this section's incident.
+
 ## What a run that stopped early can say
 
 A run that crashed or timed out stopped somewhere, and says nothing about
@@ -185,4 +215,69 @@ cannot pass rule 1, and that is deliberate: it needs the owner.
     weighed against all of main's replays, finished or not.
 
   Not done: step 5's blind variants (the canaries were written by the
+  author of the fix).
+
+- **2026-12-12, PR #14 again (false block; no issue).** With the fix
+  above in, the same PR (it makes one test file finish in seconds instead
+  of timing out, and touches nothing else) was blocked for three other
+  files: two of one module failing 13 and 14 replays of 20 against 1 of
+  20 on main's build, and a third executing fewer checks 19 of 20 against
+  11 of 20. The two create and delete one registry key of a fixed name,
+  as every file of that module does. The suite ran a shard's files four
+  at a time in one prefix, and on the PR's build, where the file that no
+  longer timed out had moved everything scheduled after it, the two ran
+  at the same moment and each deleted the key under the other. (The
+  third is likely the same: what else was running when it measured.)
+  Class: *test files were run side by side, and they are not written
+  for it; which ones collide is decided by the schedule, and a PR changes
+  the schedule.* Replaying the shard on both builds made the two builds
+  comparable only while both had the same schedule. Much of what the gate
+  had been settling as noise looks like the same thing (files that use the
+  clipboard, drag and drop, input devices, device installation, a local
+  HTTP server: none of them on the list of modules that were kept from
+  overlapping, which only knew about windows and audio).
+  Layer changed: how the suite is run, not how it is judged. One test
+  file at a time (`run::run_alone`, `nextest.toml`), the list of modules
+  that must not overlap deleted, and the wall time bought back with more
+  shards (`ci/SHARDS`: 4 to 8). The rule is the section "How the suite is
+  run". The gate's code and its canaries are untouched: the canaries
+  model state left in a prefix by the file before, which is still how
+  the suite runs.
+
+  Canary first: `test_files_sharing_state_break_each_other_when_they_overlap`
+  (`fake_wine.rs`) is the incident in the old runner's terms, six files
+  that create, use and delete one key, run at once; it shows they fail.
+  `trials_sharing_state_do_not_interfere_at_any_thread_count` runs the
+  same six through the suite's trials at four threads and all pass;
+  `a_trial_waits_for_a_test_file_another_process_is_running` holds it
+  between processes, which is how nextest starts trials. It is not in
+  `gate_canaries.rs` because `gate::local` has always run test files one
+  after another: the gate's model of a run was right, and the real runs
+  did not match it.
+
+  Considered and not done:
+  - *A prefix (and wineserver) per test file, still side by side.* Stops
+    the registry collisions. Leaves the display, clipboard, focus, ports,
+    audio and CPU shared, so the class stays, and changes what the suite
+    tests (see the section).
+  - *A prefix and an X display per test file.* The same with two fewer
+    things shared; ports, audio and timing remain, and every new kind of
+    shared state would be another patch.
+  - *Serializing within a module, or a longer list.* A model of what
+    tests share, by name. The old list was that, and was wrong.
+
+  What this gives up:
+  - *Machine time.* A shard's run costs the sum of its test files instead
+    of the longest chain of them; measured cost is in the design
+    addendum of this date.
+  - *The baseline changes at this merge.* Main's runs from before it were
+    made side by side, so this PR's first run differs from them in many
+    files, on identical code; the replays (both builds, the new way)
+    settle each one as not the PR's. The first main run after the merge
+    is the new baseline.
+  - *Not covered:* state that survives from one test file to the next in
+    a shard is still shared, by design. Machines differ from run to run;
+    replays put both builds on one.
+
+  Not done: step 5's blind variants (the tests were written by the
   author of the fix).

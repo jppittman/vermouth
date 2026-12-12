@@ -1,8 +1,8 @@
 # winetest-runner
 
 Runs Wine's conformance tests from a built Wine tree as Rust test trials,
-one per test file, so `cargo nextest` can run them in parallel, time them
-out, retry them and report regressions.
+one per test file, so `cargo nextest` can select and shard them, time them
+out and report regressions. Test files run one at a time.
 
 ```
 x86_64::ntdll::atom
@@ -86,6 +86,11 @@ cargo nextest run --test wine --no-fail-fast 2>&1 \
 
 ## nextest
 
-`.config/nextest.toml` serializes the tests that fight over the desktop
-(windows, focus, clipboard, Direct3D) and over the audio device, and sets
-a 180s backstop timeout above the runner's own.
+`.config/nextest.toml` runs one test file at a time and sets a 180s
+backstop timeout above the runner's own. nextest is here to select, shard,
+time out and report, not to run test files side by side: Wine's tests are
+written to run one after another in one prefix on an otherwise idle
+machine, as `winetest.exe` runs them. Every trial also takes a lock in the
+scratch directory (`run::run_alone`), so two test files never overlap even
+when the runner is started with more threads, or twice on the same
+scratch directory. To go faster, use more machines: `--partition hash:K/N`.

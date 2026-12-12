@@ -1,7 +1,9 @@
 # Builds vermouth for x86_64 Linux and runs Wine's whole conformance suite
-# on it, `runs` times over, each run split into 4 shards. Every test job
-# uploads one directory of per-test-file records (see ci/winetest-runner).
-# Called by pr.yml (one run) and main.yml (three runs, the baseline).
+# on it, `runs` times over, each run split into shards (ci/SHARDS says how
+# many), one machine per shard. A shard's test files run one at a time
+# (ci/run-shard.sh). Every test job uploads one directory of per-test-file
+# records (see ci/winetest-runner). Called by pr.yml (one run) and main.yml
+# (three runs, the baseline).
 #
 # With `ci-ref` set (PRs: the base commit), the build scripts, test runner
 # and shard script come from that commit's ci/, not the tree under test, so
@@ -26,11 +28,18 @@ jobs:
   build-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      shards: ${{ steps.shards.outputs.list }}
     steps:
       - uses: actions/checkout@v4
       - name: Use the trusted ci/
         if: inputs.ci-ref != ''
         run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      # The one place the number of shards is written down is ci/SHARDS,
+      # which ci/run-shard.sh reads too.
+      - name: List the shards
+        id: shards
+        run: echo "list=$(jq -nc --argjson n "$(cat ci/SHARDS)" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: ci/build/apt-deps.sh
       - uses: actions/cache/restore@v4
@@ -70,7 +79,7 @@ jobs:
       fail-fast: false
       matrix:
         run: ${{ fromJSON(inputs.runs) }}
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.build-linux.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,8 +99,8 @@ jobs:
         with: { tool: cargo-nextest }
       - name: Start X and audio
         run: ci/build/xorg-dummy.sh :0
-      - name: Run shard ${{ matrix.shard }} of 4
-        run: ci/run-shard.sh "$RUNNER_TEMP/tree" "$RUNNER_TEMP/wt" "${{ matrix.shard }}/4"
+      - name: Run shard ${{ matrix.shard }}
+        run: ci/run-shard.sh "$RUNNER_TEMP/tree" "$RUNNER_TEMP/wt" "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

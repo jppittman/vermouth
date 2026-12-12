@@ -1,10 +1,20 @@
 # nextest settings for the Wine conformance suite (the `wine` test target).
 #
+# One test file at a time, in every profile (the others inherit it from
+# the default). Wine's tests are written to run one after another, as
+# winetest.exe runs them: they share registry keys, the clipboard, the
+# focus, local ports and the audio device, and many measure time. The
+# runner enforces it whatever this says (run::run_alone, a lock every
+# trial takes); the setting is here so that no trial's wait for that lock
+# counts against its timeout. There is no list of tests that must not
+# overlap, because none may.
+#
 # Each trial already enforces WINETEST_TIMEOUT (120s by default) and kills
 # the test's whole process group. nextest's own timeout is the backstop for
 # a runner that hangs anyway, so it fires later.
 
 [profile.default]
+test-threads = 1
 slow-timeout = { period = "60s", terminate-after = 3 }
 fail-fast = false
 status-level = "fail"
@@ -21,7 +31,8 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 path = "junit.xml"
 
 # The CI gate: every trial once. Flakiness is judged by the gate, which
-# re-runs suspects side by side with main's build; retries here would hide it.
+# replays a suspect's shard on the PR's build and on main's; retries here
+# would hide it.
 [profile.gate]
 retries = 0
 fail-fast = false
@@ -39,19 +50,3 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 path = "junit.xml"
 store-success-output = true
 store-failure-output = true
-
-# Overrides under profile.default apply to the ci profile too.
-[test-groups]
-# Tests that create windows, move focus, grab the mouse or the clipboard,
-# or drive the display. Two at once steal focus from each other.
-desktop = { max-threads = 1 }
-# Tests that open the default audio device.
-audio = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = 'binary_id(winetest-runner::wine) & test(/^[^:]+::(comctl32|comdlg32|d2d1|d3d8|d3d9|d3d10|d3d10_1|d3d10core|d3d11|d3d12|ddraw|ddrawex|dinput|dinput8|dxgi|imm32|msctf|oleacc|riched20|riched32|shell32|uiautomationcore|user32|win32u|windowscodecs|wined3d)::/)'
-test-group = "desktop"
-
-[[profile.default.overrides]]
-filter = 'binary_id(winetest-runner::wine) & test(/^[^:]+::(dsound|mmdevapi|winmm|xaudio2_7|xaudio2_8|xaudio2_9)::/)'
-test-group = "audio"

@@ -1,10 +1,12 @@
 # Replays shards of Wine's suite on the PR's build and on main's build for
 # the PR's base commit, for the gate to settle its candidates with (see
 # ci/replay-shard.sh and ci/winetest-runner/src/gate.rs). Each job replays
-# one shard `pairs`/4 times (rounded up) on each build in turn; four jobs
+# one shard `pairs`/2 times (rounded up) on each build in turn; two jobs
 # per shard share a round, so a round takes as long as its longest job.
-# (Four, so that all four shards' jobs start at once within the 20 jobs an
-# account may run at a time, with room for the rest of the PR's jobs.)
+# (Two, so that every shard's jobs start at once within the 20 jobs an
+# account may run at a time, with room for the rest of the PR's jobs. A
+# machine runs one test file at a time, so a round is only made shorter by
+# more machines, and those are all there are.)
 #
 # Like wine-suite.yml, with `ci-ref` set the scripts come from that
 # commit's ci/.
@@ -44,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
-        job: [1, 2, 3, 4]
+        job: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,12 +76,12 @@ jobs:
         with: { tool: cargo-nextest }
       - name: Start X and audio
         run: ci/build/xorg-dummy.sh :0
-      - name: Replay shard ${{ matrix.shard }} of 4 on both builds
+      - name: Replay shard ${{ matrix.shard }} on both builds
         env:
           PAIRS: ${{ inputs.pairs }}
         run: |
           ci/replay-shard.sh "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$RUNNER_TEMP/replays" \
-            "${{ matrix.shard }}/4" "$(( (PAIRS + 3) / 4 ))" "r${{ inputs.round }}-j${{ matrix.job }}" "${{ matrix.job }}"
+            "${{ matrix.shard }}" "$(( (PAIRS + 1) / 2 ))" "r${{ inputs.round }}-j${{ matrix.job }}" "${{ matrix.job }}"
       - uses: actions/upload-artifact@v4
         with:
           name: replay-r${{ inputs.round }}-s${{ matrix.shard }}-j${{ matrix.job }}
