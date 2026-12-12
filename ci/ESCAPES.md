@@ -45,6 +45,27 @@ quarantine list, no threshold tuned until the incident passes. A gate that
 blocks clean PRs gets re-run until green, and then it stops catching real
 ones.
 
+## What a run that stopped early can say
+
+A run that crashed or timed out stopped somewhere, and says nothing about
+the checks after that point. The gate treats the two kinds of signal
+differently there, and the difference is deliberate:
+
+- **A failing check counts wherever it is.** A PR run that fails a check
+  no main run showed is blamed for it, even when no main run got far
+  enough to pass or fail it. Nothing shows that main fails it too, and if
+  it merged it would be main's baseline from then on, where no later
+  comparison could find it.
+- **A todo check or a skip counts only against main runs that finished.**
+  It is not a failure: it says the run got to that line. Where no main run
+  finished, the gate reports the file as finished for the first time, with
+  its counts, and they become main's baseline at the merge.
+
+Do not "fix" either half into the other. Comparing todo and skips with
+runs that stopped blocks every PR that fixes a crash or a timeout.
+Excusing failures the same way lets a PR hide them behind such a fix for
+good.
+
 ## Changing the gate
 
 A PR changes the gate (`ci/`, `.github/`, `rust-toolchain.toml`) or the
@@ -110,3 +131,58 @@ cannot pass rule 1, and that is deliberate: it needs the owner.
 
   Not done: step 5's blind variants. The three canaries of class 1 were
   written by the author of the fix.
+
+- **2026-12-12, PR #14 (false block; no issue).** A PR that stopped a
+  test file from timing out was blocked for "more todo", 8 replays of 8
+  against 0 of 8. Every run of main's build that the file was compared
+  with (the three in the baseline, the eight replays) had timed out, with
+  no summary line; the PR's runs finished, and reported the todo checks
+  they got to.
+  Class: *a count was compared with runs that stopped before they could
+  have produced it.* Three places had it, none specific to a test:
+  1. Todo checks and skips in a PR run that finished, against a baseline
+     in which no run did (canaries
+     `file_that_now_finishes_is_not_blamed_for_the_todo_checks_it_reaches`,
+     `file_that_no_longer_crashes_is_not_blamed_for_the_skips_it_reaches`).
+  2. The failure count, which comes from the summary line: main's runs
+     printed a failing check and then crashed, the PR's run printed the
+     same one and finished, and one failure was "more failures" than none
+     (`failure_main_showed_before_it_crashed_is_not_new_when_the_file_finishes`).
+  3. Replays: a main replay that stopped early was counted as one that
+     did not have the todo or the skip.
+
+  The old gate blocked all three canaries. Layer changed: what a signal
+  is compared with (`Signal::is_reach`, `signals`, `judge`); the rule is
+  the section "What a run that stopped early can say". A trial that
+  raises both kinds of signal is two candidates, since they are settled
+  against different main replays. For todo and skips main's rate is taken
+  over its replays that finished (`decide_observed`, held under 1% false
+  blocks by `no_flake_rate_blocks_a_build_that_finishes_more_often`).
+
+  The hole this could have opened, and why failures were left out of it:
+  if a file that newly finishes were excused everything it finds, a PR
+  could fix a timeout and break what is behind it, and the next baseline
+  would hold the breakage. `main.yml` would not find it either: it
+  compares with the parent's baseline, which has the same blind spot. So
+  failing checks, check-mode mismatches, and failure counts no printed
+  line accounts for still block
+  (`failing_check_in_a_file_that_now_finishes_blocks`,
+  `check_mode_mismatch_in_a_file_that_no_longer_crashes_blocks`,
+  `second_failing_check_behind_the_one_main_crashed_after_blocks`), and
+  todo and skips still block against main runs that finished
+  (`more_todo_checks_than_main_runs_that_finished_blocks`,
+  `more_todo_checks_in_a_file_main_finishes_only_sometimes_blocks`).
+
+  What this gives up, both ways:
+  - *Passes:* a PR that turns a crash or timeout into a `skip()` of the
+    same region, or adds `todo_wine` in a file no main run finishes. The
+    gate has nothing to compare with; it lists the file and its counts
+    under "Finished here, never on main" in the PR's summary.
+  - *Blocks:* a PR that makes a file finish, where the checks it newly
+    reaches fail for reasons main's build shares. There is no evidence
+    that main shares them, and the gate will not assume it. That PR needs
+    the owner. The same holds in replays: a failure the PR shows is
+    weighed against all of main's replays, finished or not.
+
+  Not done: step 5's blind variants (the canaries were written by the
+  author of the fix).
