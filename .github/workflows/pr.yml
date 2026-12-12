@@ -1,19 +1,43 @@
 # The merge gate. The one required check is the `gate` job: it runs even
 # when a job it needs failed or was skipped, and fails unless every one of
-# them succeeded, so a broken or skipped job can never let a PR through.
+# them ended the way a passing PR's must, so a broken or skipped job can
+# never let a PR through.
 #
-# Conformance: the PR's build runs Wine's whole suite once; `wtgate check`
-# compares every test file with the envelope of main's own runs for the
-# PR's base commit (main.yml): state, failing checks and how often each
-# fails, failure/executed/todo counts, skips. Anything outside it is re-run
-# on both builds side by side, and only what the PR build reproduces and
-# main's does not blocks. Build scripts, runner and gate tool all come from
-# the base commit's ci/, so a PR is judged by the rules already on main.
+# Conformance, in three steps that are all main's rules (ci/ comes from the
+# base commit, see below):
 #
-# Known limit: this file itself runs from the PR. Every merged change to
-# the gate is logged to the ci-audit issue (main.yml), and main.yml checks
-# each merge against its parent, so a gate weakened in a PR is caught on
-# the next regression that reaches main.
+# 1. The PR's build runs Wine's whole suite once (wine-suite.yml).
+#    `wtgate check` compares every test file with the envelope of main's
+#    own runs for the PR's base commit (main.yml): state, failing checks
+#    and how often each fails, failure/executed/todo counts, skips.
+#    Anything outside it is a candidate.
+# 2. Candidates are settled by replays (replay.yml): the candidate's whole
+#    shard run again, the way the suite runs it, on the PR's build and on
+#    main's, in turn on one machine. A first round of at least five
+#    replays: a candidate the PR build never shows again is dropped, one
+#    it shows every time and main never does is a regression, and the rest
+#    get a second round, up to twenty in all.
+# 3. The final verdict is recomputed from all the records. Only what the
+#    PR build shows more often than main's blocks; a candidate without
+#    enough replays to tell blocks too.
+#
+# A PR changes either the gate (ci/, workflows, toolchain pin) or the
+# product, never both.
+#
+# - A product PR is built, run and judged by the base commit's ci/, so by
+#   the rules already on main.
+# - A gate-only PR has main's product, so comparing it with main says
+#   nothing about the product; what needs judging is the new gate. It is
+#   built, run and judged by its own ci/ and must come out clean (its gate
+#   does not block identical code under real noise), and its gate must pass
+#   the base commit's canaries (it still blocks everything the old gate was
+#   specified to block). So a gate fix can land by itself, and a PR cannot
+#   use the gate route to wave product changes through.
+#
+# Known limit: the workflows themselves run from the PR. Every merged
+# change to the gate is logged to the ci-audit issue (main.yml), and
+# main.yml checks each merge against its parent, so a gate weakened in a PR
+# is caught on the next regression that reaches main.
 name: pr
 
 on:
@@ -29,145 +53,134 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
+  classify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.kind.outputs.base }}
+      ci-ref: ${{ steps.kind.outputs.ci-ref }}
     steps:
+      # What is built and tested is the merge of the PR into main. Its first
+      # parent is the commit the PR is compared with: that one, and not
+      # whatever the event says main was, so the two can never differ.
       - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: ci/build/apt-deps.sh flex bison libclang-dev
-      - name: Configure (for crates that bind to Wine headers)
-        run: ./configure -q --enable-win64 --without-x --without-freetype --without-mingw --with-vermouth-font
-      - run: ci/rust-lint.sh
-
-  suite:
-    uses: ./.github/workflows/wine-suite.yml
-    with:
-      ci-ref: ${{ github.event.pull_request.base.sha }}
-
-  build-macos:
-    uses: ./.github/workflows/build-macos.yml
-    with:
-      ci-ref: ${{ github.event.pull_request.base.sha }}
-
-  gate:
-    if: always()
-    needs: [rust, suite, build-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    env:
-      GH_TOKEN: ${{ github.token }}
-      BASE: ${{ github.event.pull_request.base.sha }}
-    steps:
-      - name: Every job must have succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e 'length == 3 and all(.[]; .result == "success")' >/dev/null
-
-      - uses: actions/checkout@v4
-        with: { path: pr-src, fetch-depth: 0 }
-
-      # A PR changes either the gate (ci/, workflows, toolchain pin) or the
-      # product, never both: gate changes only take effect after merge, so
-      # a mixed PR's product half would be judged by rules it also rewrites.
+        with: { fetch-depth: 2 }
       - name: Gate and product changes are separate PRs
-        working-directory: pr-src
+        id: kind
         run: |
-          files=$(git diff --name-only "$BASE" HEAD)
+          base=$(git rev-parse HEAD^1)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          files=$(git diff --name-only HEAD^1 HEAD)
           gate=$(grep -E '^(\.github/|ci/|rust-toolchain\.toml$)' <<<"$files" || true)
           product=$(grep -vE '^(\.github/|ci/|rust-toolchain\.toml$)' <<<"$files" || true)
           if [ -n "$gate" ] && [ -n "$product" ]; then
             echo "::error::This PR changes both the CI gate and the product. Split it: gate files:"
             echo "$gate"; exit 1
           fi
-
-      - name: Find main's results for the base commit
-        id: base
-        run: |
-          # Any main.yml run for exactly this commit (push or a manual re-run)
-          # whose `baseline` job succeeded. (The run as a whole may be red, e.g.
-          # after an escape; the PR fixing that must still be judged.) Wait
-          # while one is still going.
-          ok=
-          for i in $(seq 90); do
-            # Unreadable (e.g. main.yml not on main yet) reads as "no runs";
-            # that is safe because the bootstrap check below still requires
-            # the base to predate the gate.
-            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$BASE&per_page=20" --jq '.workflow_runs' 2>/dev/null || echo '[]')
-            for id in $(jq -r '.[].id' <<<"$runs"); do
-              done_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
-                --jq '[.jobs[] | select(.name == "baseline" and .conclusion == "success")] | length')
-              if [ "$done_ok" -gt 0 ]; then ok=$id; break; fi
-            done
-            [ -n "$ok" ] && break
-            busy=$(jq -r 'map(select(.status != "completed")) | length' <<<"$runs")
-            [ "$busy" -gt 0 ] || break
-            echo "main.yml for $BASE still running; waiting"; sleep 60
-          done
-          if [ -n "$ok" ]; then echo "run=$ok" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if git -C pr-src cat-file -e "$BASE:ci/winetest-runner/src/gate.rs" 2>/dev/null; then
-            echo "::error::main has no successful main.yml run for $BASE. Run main.yml for that commit (Actions > main > Run workflow) and re-run this check."
-            exit 1
+          if [ -n "$gate" ]; then
+            echo "::notice::Gate-only PR: judged by its own ci/, which must find main's code clean and pass main's canaries."
+            echo "ci-ref=" >> "$GITHUB_OUTPUT"
+          else
+            echo "ci-ref=$base" >> "$GITHUB_OUTPUT"
           fi
-          echo "bootstrap=1" >> "$GITHUB_OUTPUT"
-          echo "::notice::Bootstrap: the base commit predates the gate, so there is no baseline. Conformance is not compared for this PR; every other job still had to pass."
 
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
       - uses: actions/checkout@v4
-        if: steps.base.outputs.bootstrap != '1'
-        with:
-          ref: ${{ env.BASE }}
-          path: base-src
-          sparse-checkout: |
-            ci
-            rust-toolchain.toml
+        with: { fetch-depth: 2 }
       - name: Install dependencies
-        if: steps.base.outputs.bootstrap != '1'
-        run: base-src/ci/build/apt-deps.sh
-      - uses: actions/download-artifact@v4
-        if: steps.base.outputs.bootstrap != '1'
-        with: { name: tree-linux, path: dl/pr }
-      - uses: actions/download-artifact@v4
-        if: steps.base.outputs.bootstrap != '1'
-        with: { pattern: records-r1-s*, path: dl/records }
-      - uses: actions/download-artifact@v4
-        if: steps.base.outputs.bootstrap != '1'
-        with:
-          name: tree-linux
-          path: dl/base
-          run-id: ${{ steps.base.outputs.run }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        if: steps.base.outputs.bootstrap != '1'
-        with:
-          name: baseline
-          path: dl/baseline
-          run-id: ${{ steps.base.outputs.run }}
-          github-token: ${{ github.token }}
-      - name: Unpack
-        if: steps.base.outputs.bootstrap != '1'
+        run: ci/build/apt-deps.sh flex bison libclang-dev
+      - name: Configure (for crates that bind to Wine headers)
+        run: ./configure -q --enable-win64 --without-x --without-freetype --without-mingw --with-vermouth-font
+      - run: ci/rust-lint.sh
+      # The canaries are the gate's specification. A PR may add cases; the
+      # ones main has must keep passing against whatever gate the PR has.
+      # (HEAD is the merge of the PR into main; HEAD^1 is main.)
+      - name: The base commit's gate canaries hold for this PR's gate
         run: |
-          for side in pr base; do
-            mkdir -p "$RUNNER_TEMP/$side" && zstd -dc "dl/$side/tree.tar.zst" | tar -xf - -C "$RUNNER_TEMP/$side"
-            rm "dl/$side/tree.tar.zst"
-          done
-          mkdir -p records && find dl/records -path '*/records/*.json' -exec cp {} records/ \;
-          echo "$(ls records | wc -l) PR records"
-      - uses: taiki-e/install-action@v2
-        if: steps.base.outputs.bootstrap != '1'
-        with: { tool: cargo-nextest }
-      - name: Start X (one display per build) and audio
-        if: steps.base.outputs.bootstrap != '1'
-        run: base-src/ci/build/xorg-dummy.sh :0 && base-src/ci/build/xorg-dummy.sh :1
-      - name: Compare with main and confirm
-        if: steps.base.outputs.bootstrap != '1'
-        working-directory: base-src/ci/winetest-runner
+          canaries=ci/winetest-runner/tests/gate_canaries.rs
+          if ! git cat-file -e "HEAD^1:$canaries" 2>/dev/null; then
+            echo "::notice::the base commit has no gate canaries"; exit 0
+          fi
+          git show "HEAD^1:$canaries" > ci/winetest-runner/tests/base_gate_canaries.rs
+          cd ci/winetest-runner && cargo test --locked --test base_gate_canaries
+
+  suite:
+    needs: classify
+    uses: ./.github/workflows/wine-suite.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+
+  build-macos:
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      ci-ref: ${{ github.event.pull_request.base.sha }}
+
+  # First look: which test files did something main's runs never did?
+  plan:
+    needs: [classify, suite]
+    uses: ./.github/workflows/gate-verdict.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+      base: ${{ needs.classify.outputs.base }}
+
+  round1:
+    needs: [classify, plan]
+    if: needs.plan.outputs.more == 'true'
+    uses: ./.github/workflows/replay.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+      base-run: ${{ needs.plan.outputs.base-run }}
+      shards: ${{ needs.plan.outputs.shards }}
+      pairs: ${{ needs.plan.outputs.pairs }}
+      round: "1"
+
+  plan2:
+    needs: [classify, round1]
+    uses: ./.github/workflows/gate-verdict.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+      base: ${{ needs.classify.outputs.base }}
+
+  round2:
+    needs: [classify, plan, plan2]
+    if: needs.plan2.outputs.more == 'true'
+    uses: ./.github/workflows/replay.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+      base-run: ${{ needs.plan.outputs.base-run }}
+      shards: ${{ needs.plan2.outputs.shards }}
+      pairs: ${{ needs.plan2.outputs.pairs }}
+      round: "2"
+
+  # Runs whichever replay rounds were or were not needed, and decides from
+  # every record there is.
+  verdict:
+    needs: [classify, suite, plan, round1, plan2, round2]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !contains(needs.*.result, 'failure') }}
+    uses: ./.github/workflows/gate-verdict.yml
+    with:
+      ci-ref: ${{ needs.classify.outputs.ci-ref }}
+      base: ${{ needs.classify.outputs.base }}
+      final: true
+
+  gate:
+    if: always()
+    needs: [classify, rust, suite, build-macos, plan, round1, plan2, round2, verdict]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The replay rounds and the second look are skipped when there is
+      # nothing for them to settle. If one was skipped that was needed, the
+      # final verdict lacks its replays and has already failed.
+      - name: Every job must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          export WINETEST_TREE="$RUNNER_TEMP/pr" WINETEST_DISPLAY=:0 WTGATE_BASE_DISPLAY=:1
-          export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
-          cargo run -q --locked --release --bin wtgate -- check \
-            --baseline "$GITHUB_WORKSPACE/dl/baseline/baseline.json" \
-            --records "$GITHUB_WORKSPACE/records" \
-            --base-tree "$RUNNER_TEMP/base" --pr-tree "$RUNNER_TEMP/pr" \
-            --budget-secs 2700 --scratch "$RUNNER_TEMP/wtgate"
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '
+            length == 9
+            and all(.classify, .rust, .suite, ."build-macos", .plan, .verdict; .result == "success")
+            and all(.round1, .plan2, .round2; .result == "success" or .result == "skipped")' >/dev/null

@@ -1,24 +1,37 @@
 //! Canaries for the merge gate: pairs of fake builds (main and a PR) where
-//! the right verdict is known, run through the same compare-and-confirm
-//! path CI uses. A change to the gate that lets one of these through, or
-//! blocks a clean one, fails here before it can weaken the real gate.
+//! the right verdict is known, run through the gate from end to end. A
+//! change to the gate that lets one of these through, or blocks a clean
+//! one, fails here before it can weaken the real gate.
+//!
+//! This file is also the gate's specification for the next gate change: a
+//! PR's gate must pass the *base commit's* copy of this file (pr.yml), so
+//! cases here can be added by a PR but not dropped or loosened by the PR
+//! they would catch. That is why the cases only go through
+//! [`gate::local`] (two trees in, a verdict out) and the `wtgate` binary.
 //!
 //! Each fake build's `wine` reads `<tree>/behaviour`: one `unit mode` per
 //! line. Modes: `pass`, `fail:<line>[xN][,...]` (failing checks in
 //! `<unit>.c`, N times each), `bail` (passes after 2 checks instead of 9),
-//! `skip:<line>`, `childcrash:<line>` (fails at line 3 and a child crash at
+//! `skip:<line>`, `mismatch` (passes, but a Rust module's check mode
+//! reports a difference from C), `childcrash:<line>` (fails at line 3 and a child crash at
 //! `<line>`), `crash`, `every<k>:<r>` (fails at line 7 on run n of this build when
 //! n % k == r, counting from 0: a flaky test with a known rate).
+//!
+//! Modes that depend on what else ran in the same prefix, as real test
+//! files do: `after:<unit>` (fails at line 6 once `<unit>` has run in this
+//! prefix), `cold` (fails at line 6 the first time it runs in a prefix),
+//! `poison` (passes, and leaves state behind) with `ifpoison` (fails at
+//! line 6 in a prefix where a `poison` file ran).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use winetest_runner::gate::{self, Baseline, Builds, Decision, TreeSiteMap};
+use winetest_runner::gate;
 use winetest_runner::record::Record;
-use winetest_runner::run::{ensure_prefix, run_unit_record};
 use winetest_runner::{Config, discover};
 
 const FAKE_WINE: &str = r#"#!/bin/sh
@@ -28,8 +41,15 @@ TREE=$(dirname "$0")
 MODE=$(awk -v u="$UNIT" '$1 == u { print $2 }' "$TREE/behaviour")
 summary() { [ "$1" = 1 ] && noun=failure || noun=failures
   echo "0abc:$UNIT: ${EXECUTED:-9} tests executed (0 marked as todo, 0 as flaky, $1 $noun), 0 skipped."; }
+state() { echo "$UNIT.c:6: Test failed: state left in the prefix"; summary 1; exit 1; }
+RAN="$WINEPREFIX/ran.$UNIT"; FIRST=1; [ -e "$RAN" ] && FIRST=0; : > "$RAN"
 case "$MODE" in
+  after:*) [ -e "$WINEPREFIX/ran.${MODE#after:}" ] && state; summary 0; exit 0;;
+  cold) [ $FIRST = 1 ] && state; summary 0; exit 0;;
+  poison) : > "$WINEPREFIX/poison"; summary 0; exit 0;;
+  ifpoison) [ -e "$WINEPREFIX/poison" ] && state; summary 0; exit 0;;
   pass) summary 0; exit 0;;
+  mismatch) echo "0124:err:vermouth:check_report dib mismatch: solid_rects, 8"; summary 0; exit 0;;
   bail) EXECUTED=2; summary 0; exit 0;;
   skip:*) echo "$UNIT.c:${MODE#skip:}: Tests skipped: no device"; summary 0; exit 0;;
   childcrash:*) echo "$UNIT.c:3: Test failed: no"
@@ -83,44 +103,16 @@ fn tree(root: &Path, name: &str, behaviour: &[(&str, &str)], src: &[(&str, &str)
     tree
 }
 
-fn config(tree: &Path, scratch: &Path) -> Config {
-    Config {
-        wine: tree.join("wine"),
-        prefix: scratch.join("prefix"),
-        scratch: scratch.to_path_buf(),
-        tree: tree.to_path_buf(),
-        timeout: Duration::from_secs(5),
-        winedebug: "-all".into(),
-        display: None,
-        report_flaky: false,
-        known_failures: Default::default(),
-        extra_env: vec![],
-    }
-}
-
-/// One full run of `tree`: a record per test file.
-fn full_run(tree: &Path, scratch: &Path) -> BTreeMap<String, Record> {
-    let c = config(tree, scratch);
-    ensure_prefix(&c).unwrap();
-    discover::discover(tree)
-        .unwrap()
-        .iter()
-        .map(|u| {
-            let (r, _) = run_unit_record(&c, u).unwrap();
-            (r.trial.clone(), r)
-        })
-        .collect()
-}
-
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Pass,
     Block,
 }
 
-/// The gate's whole decision for a PR: compare one PR run with a baseline of
-/// three main runs, confirm candidates, block on any regression, unresolved
-/// candidate or missing test file.
+/// The gate's whole decision for a PR, as CI makes it: a baseline of three
+/// full runs of main's build, one full run of the PR's, replays of both for
+/// whatever that run makes a candidate, and a block on any regression,
+/// unsettled candidate or missing test file.
 fn gate(
     base: &[(&str, &str)],
     base_src: &[(&str, &str)],
@@ -130,42 +122,12 @@ fn gate(
     let root = tempfile::tempdir().unwrap();
     let base_tree = tree(root.path(), "base", base, base_src);
     let pr_tree = tree(root.path(), "pr", pr, pr_src);
-    let mut b = Baseline::default();
-    for i in 0..3 {
-        b.add_run(full_run(&base_tree, &root.path().join(format!("base-run{i}"))).values());
-    }
-    let pr_run = full_run(&pr_tree, &root.path().join("pr-run"));
-    let units = discover::discover(&pr_tree).unwrap();
-    let map = TreeSiteMap::new(&base_tree, &pr_tree, &units);
-    let cmp = gate::compare(&b, &pr_run, &map);
-    if !cmp.missing.is_empty() {
-        return Verdict::Block;
-    }
-    let template = config(&pr_tree, &root.path().join("t"));
-    let builds = Builds::new(
-        &template,
-        &base_tree,
-        &pr_tree,
-        &root.path().join("confirm"),
-        None,
-    )
-    .unwrap();
-    let confirmed = gate::confirm(
-        &b,
-        &builds,
-        &map,
-        cmp.candidates,
-        Duration::from_secs(120),
-        &mut |_| {},
-    )
-    .unwrap();
-    if confirmed
-        .iter()
-        .any(|c| c.decision != Some(Decision::Clear))
-    {
-        Verdict::Block
-    } else {
-        Verdict::Pass
+    let scratch = root.path().join("scratch");
+    let template = Config::for_tree(&pr_tree, &scratch, Duration::from_secs(5));
+    let a = gate::local(&template, &base_tree, &pr_tree, &scratch, 3).unwrap();
+    match a.verdict() {
+        gate::Verdict::Pass => Verdict::Pass,
+        _ => Verdict::Block,
     }
 }
 
@@ -293,4 +255,271 @@ fn child_crash_in_an_already_failing_file_blocks() {
         gate(&[("a", "fail:3")], SRC, &[("a", "childcrash:5")], SRC),
         Verdict::Block
     );
+}
+
+#[test]
+fn check_mode_mismatch_blocks_even_when_the_test_passes() {
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "mismatch")], SRC),
+        Verdict::Block
+    );
+}
+
+// A test file's result depends on what ran before it and beside it in the
+// same prefix. The gate must judge a candidate under the conditions it was
+// seen in: replaying the whole suite on both builds, never the one file on
+// its own. (The first gate re-ran candidates alone, in a prefix it reused.
+// It passed the next three PRs: none reproduces that way.)
+
+#[test]
+fn regression_that_needs_another_test_to_have_run_blocks() {
+    assert_eq!(
+        gate(
+            &[("a", "pass"), ("b", "pass")],
+            SRC,
+            &[("a", "pass"), ("b", "after:a")],
+            SRC
+        ),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn regression_only_in_a_fresh_prefix_blocks() {
+    assert_eq!(
+        gate(
+            &[("a", "pass"), ("b", "pass")],
+            SRC,
+            &[("a", "pass"), ("b", "cold")],
+            SRC
+        ),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn test_broken_by_what_the_pr_makes_another_test_leave_behind_blocks() {
+    // The failing file behaves the same on both builds; the PR changed its
+    // neighbour.
+    assert_eq!(
+        gate(
+            &[("a", "pass"), ("b", "ifpoison")],
+            SRC,
+            &[("a", "poison"), ("b", "ifpoison")],
+            SRC
+        ),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn state_dependent_failures_main_has_too_pass() {
+    let s = [("a", "poison"), ("b", "ifpoison"), ("c", "cold")];
+    assert_eq!(gate(&s, SRC, &s, SRC), Verdict::Pass);
+}
+
+// Main's runs differ from each other, so one PR run is outside the
+// envelope of three main runs for some files on every PR. That must cost
+// replays, never the verdict, however many files it is.
+
+#[test]
+fn many_flaky_files_at_once_pass() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    // Main's three baseline runs miss every one; the PR's first run hits
+    // every one.
+    let base: Vec<(&str, &str)> = names.iter().map(|n| (*n, "every4:3")).collect();
+    let pr: Vec<(&str, &str)> = names.iter().map(|n| (*n, "every4:0")).collect();
+    assert_eq!(gate(&base, SRC, &pr, SRC), Verdict::Pass);
+}
+
+#[test]
+fn rare_flake_on_both_builds_passes() {
+    assert_eq!(
+        gate(&[("a", "every8:5")], SRC, &[("a", "every8:0")], SRC),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn new_flake_in_half_the_runs_blocks() {
+    assert_eq!(
+        gate(&[("a", "pass")], SRC, &[("a", "every2:0")], SRC),
+        Verdict::Block
+    );
+}
+
+#[test]
+fn regression_among_flaky_files_blocks() {
+    assert_eq!(
+        gate(
+            &[("a", "every4:3"), ("b", "every4:3"), ("c", "pass")],
+            SRC,
+            &[("a", "every4:0"), ("b", "every4:0"), ("c", "fail:2")],
+            SRC
+        ),
+        Verdict::Block
+    );
+}
+
+// The same verdicts from the `wtgate` binary, fed records the way CI feeds
+// it: the first run split into shards, replays arriving in rounds.
+
+struct Cli {
+    root: tempfile::TempDir,
+    base_tree: PathBuf,
+    pr_tree: PathBuf,
+    replays: usize,
+}
+
+impl Cli {
+    fn new(base: &[(&str, &str)], pr: &[(&str, &str)]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base_tree = tree(root.path(), "base", base, SRC);
+        let pr_tree = tree(root.path(), "pr", pr, SRC);
+        let cli = Cli {
+            root,
+            base_tree,
+            pr_tree,
+            replays: 0,
+        };
+        // Main's baseline, through `wtgate baseline`.
+        let mut args = vec!["baseline".to_owned(), cli.path("baseline.json")];
+        for i in 0..3 {
+            let dir = format!("main-{i}");
+            cli.write(&dir, &cli.run(&cli.base_tree, &dir));
+            args.push(cli.path(&dir));
+        }
+        assert!(Command::new(WTGATE).args(&args).status().unwrap().success());
+        // The PR's first run: each test file in a shard of its own.
+        for (shard, (trial, r)) in cli.run(&cli.pr_tree, "first").into_iter().enumerate() {
+            cli.write(&format!("records/{shard}"), &BTreeMap::from([(trial, r)]));
+        }
+        cli
+    }
+
+    fn path(&self, rel: &str) -> String {
+        self.root.path().join(rel).display().to_string()
+    }
+
+    fn run(&self, tree: &Path, tag: &str) -> BTreeMap<String, Record> {
+        let scratch = self.root.path().join("scratch");
+        let config = Config::for_tree(tree, &scratch, Duration::from_secs(5));
+        let units = discover::discover(tree)
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.trial_name(), u))
+            .collect();
+        gate::full_run(&config, &units, tag).unwrap()
+    }
+
+    fn write(&self, dir: &str, records: &BTreeMap<String, Record>) {
+        let dir = self.root.path().join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (trial, r) in records {
+            let name = format!("{}.json", trial.replace("::", "-"));
+            fs::write(dir.join(name), serde_json::to_string(r).unwrap()).unwrap();
+        }
+    }
+
+    /// `wtgate check`: its exit code and, with `plan`, the plan it wrote.
+    fn check(&self, plan: bool) -> (i32, serde_json::Value) {
+        let mut cmd = Command::new(WTGATE);
+        cmd.arg("check")
+            .args(["--baseline", &self.path("baseline.json")])
+            .args(["--records", &self.path("records")])
+            .args(["--replays", &self.path("replays")])
+            .args(["--base-tree", &self.base_tree.display().to_string()])
+            .args(["--pr-tree", &self.pr_tree.display().to_string()])
+            .env_remove("GITHUB_STEP_SUMMARY");
+        if plan {
+            cmd.args(["--plan", &self.path("plan.json")]);
+        }
+        let code = cmd.output().unwrap().status.code().unwrap();
+        let plan = fs::read_to_string(self.path("plan.json"))
+            .ok()
+            .filter(|_| plan)
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::from_str(&s).unwrap()
+            });
+        (code, plan)
+    }
+
+    /// Does what the plan asks: replays each listed shard on both builds.
+    fn replay(&mut self, plan: &serde_json::Value) {
+        for shard in plan["shards"].as_array().unwrap() {
+            for _ in 0..plan["pairs"].as_u64().unwrap() {
+                self.replays += 1;
+                let dir = format!("replays/{}/{}", shard.as_str().unwrap(), self.replays);
+                self.write(&format!("{dir}/pr"), &self.run(&self.pr_tree, "replay"));
+                self.write(&format!("{dir}/base"), &self.run(&self.base_tree, "replay"));
+            }
+        }
+    }
+}
+
+const WTGATE: &str = env!("CARGO_BIN_EXE_wtgate");
+
+#[test]
+fn cli_clean_pr_needs_no_replays() {
+    let s = [("a", "fail:3"), ("b", "pass")];
+    let cli = Cli::new(&s, &s);
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (0, Some("pass")));
+    assert_eq!(cli.check(false).0, 0);
+}
+
+#[test]
+fn cli_regression_blocks_after_one_round_of_replays_of_its_shard() {
+    let mut cli = Cli::new(
+        &[("a", "pass"), ("b", "pass")],
+        &[("a", "pass"), ("b", "fail:3")],
+    );
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (0, Some("more")));
+    // Only the shard the candidate ran in (the second), and a first round.
+    assert_eq!(plan["shards"], serde_json::json!(["1"]));
+    assert_eq!(plan["pairs"], 5);
+    // Without its replays the gate fails closed.
+    assert_eq!(cli.check(false).0, 1);
+    cli.replay(&plan);
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (1, Some("block")));
+    assert_eq!(cli.check(false).0, 1);
+}
+
+#[test]
+fn cli_flaky_file_passes_after_two_rounds() {
+    let mut cli = Cli::new(&[("a", "every4:3")], &[("a", "every4:0")]);
+    let (_, plan) = cli.check(true);
+    assert_eq!(
+        (plan["verdict"].as_str(), &plan["pairs"]),
+        (Some("more"), &5.into())
+    );
+    cli.replay(&plan);
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (0, Some("more")));
+    assert_eq!(plan["pairs"], 15);
+    // Out of replays here, the final verdict is a block, not a pass.
+    assert_eq!(cli.check(false).0, 1);
+    cli.replay(&plan);
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (0, Some("pass")));
+    assert_eq!(cli.check(false).0, 0);
+}
+
+#[test]
+fn cli_test_file_missing_from_the_first_run_blocks() {
+    let cli = Cli::new(&[("a", "pass"), ("b", "pass")], &[("a", "pass")]);
+    assert_eq!(cli.check(true).0, 1);
+    assert_eq!(cli.check(false).0, 1);
+}
+
+#[test]
+fn cli_half_a_replay_is_an_error() {
+    let mut cli = Cli::new(&[("a", "pass")], &[("a", "fail:3")]);
+    let (_, plan) = cli.check(true);
+    cli.replay(&plan);
+    fs::remove_dir_all(cli.root.path().join("replays/0/1/base")).unwrap();
+    assert_eq!(cli.check(true).0, 2);
+    assert_eq!(cli.check(false).0, 2);
 }

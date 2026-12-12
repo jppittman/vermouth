@@ -7,24 +7,34 @@
 //!     Signals every full run of a new main commit raised that its parent's
 //!     baseline never showed: regressions that got past the gate. Exit 1 if any.
 //! wtgate check --baseline B.json --records DIR --base-tree T --pr-tree T
-//!              [--budget-secs N] [--scratch DIR]
-//!     Compare a PR run with the baseline, re-run candidates on both builds,
-//!     and exit 0 (no regression), 1 (regression or unresolved) or 2 (error).
+//!              [--replays DIR] [--plan OUT.json]
+//!     Judge a PR from records: its first full run against the baseline,
+//!     then each candidate against the replays of its shard on both builds.
+//!     Exit 0 (no regression), 1 (blocked) or 2 (error).
 //! ```
 //!
-//! Every Wine setting (`WINETEST_DISPLAY`, `WINETEST_ENV_*`, timeout...) is
-//! read from the environment exactly as the test runner reads it.
+//! `check` runs nothing. `--records` holds the PR's first run, one
+//! directory of records per shard (or records directly: one shard);
+//! `--replays` holds `<shard>/<any name>/{pr,base}/`, one pair of record
+//! directories per replay (`ci/replay-shard.sh`). The trees are only read
+//! for test sources, to follow failing lines through a PR's edits, so plain
+//! checkouts do.
+//!
+//! With `--plan`, candidates the replays so far do not settle are not a
+//! failure yet: the file says which shards to replay and how many times
+//! more, and the exit code is 0. Without it they block, so a gate that
+//! could not get its replays fails closed.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use winetest_runner::Config;
 use winetest_runner::discover;
-use winetest_runner::gate::{self, Baseline, Builds, Decision, TreeSiteMap};
+use winetest_runner::gate::{self, Baseline, Decision, Pair, TreeSiteMap, Verdict};
+use winetest_runner::record::Record;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,7 +42,7 @@ fn main() -> ExitCode {
         Some("baseline") if args.len() >= 3 => baseline(&args[1], &args[2..]),
         Some("check") => check(&args[1..]),
         Some("escapes") => escapes(&args[1..]),
-        _ => Err("usage: wtgate baseline OUT.json RUN_DIR... | wtgate check --baseline B --records DIR --base-tree T --pr-tree T".into()),
+        _ => Err("usage: wtgate baseline OUT.json RUN_DIR... | wtgate check --baseline B --records DIR --base-tree T --pr-tree T [--replays DIR] [--plan OUT.json] | wtgate escapes --parent P.json RUN_DIR...".into()),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -70,6 +80,60 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// The subdirectories of `dir`, by name, sorted.
+fn subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            out.push((name.into_owned(), path));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The PR's first run: records per shard.
+fn read_first(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, Record>>, String> {
+    let shards = subdirs(dir)?;
+    let mut out = BTreeMap::new();
+    if shards.is_empty() {
+        out.insert(String::new(), gate::read_records(dir)?);
+    }
+    for (shard, path) in shards {
+        out.insert(shard, gate::read_records(&path)?);
+    }
+    if out.values().all(BTreeMap::is_empty) {
+        return Err(format!("{}: no records", dir.display()));
+    }
+    Ok(out)
+}
+
+/// Every replay under `dir`, per shard. A replay with one side missing or
+/// empty is an error: half a comparison must not count as a clean one.
+fn read_replays(dir: &Path) -> Result<BTreeMap<String, Vec<Pair>>, String> {
+    let mut out = BTreeMap::new();
+    for (shard, path) in subdirs(dir)? {
+        let mut pairs = Vec::new();
+        for (_, replay) in subdirs(&path)? {
+            let side = |name: &str| {
+                let records = gate::read_records(&replay.join(name))?;
+                if records.is_empty() {
+                    return Err(format!("{}/{name}: no records", replay.display()));
+                }
+                Ok(records)
+            };
+            pairs.push(Pair {
+                pr: side("pr")?,
+                base: side("base")?,
+            });
+        }
+        out.insert(shard, pairs);
+    }
+    Ok(out)
+}
+
 fn check(args: &[String]) -> Result<bool, String> {
     let need = |name| flag(args, name).ok_or(format!("missing {name}"));
     let base: Baseline =
@@ -78,66 +142,54 @@ fn check(args: &[String]) -> Result<bool, String> {
     if base.runs == 0 || base.trials.is_empty() {
         return Err("empty baseline".into());
     }
-    let records = gate::read_records(Path::new(need("--records")?))?;
+    let first = read_first(Path::new(need("--records")?))?;
+    let replays = match flag(args, "--replays") {
+        Some(dir) if Path::new(dir).is_dir() => read_replays(Path::new(dir))?,
+        _ => BTreeMap::new(),
+    };
     let base_tree = fs::canonicalize(need("--base-tree")?).map_err(|e| e.to_string())?;
     let pr_tree = fs::canonicalize(need("--pr-tree")?).map_err(|e| e.to_string())?;
-    let budget = Duration::from_secs(
-        flag(args, "--budget-secs")
-            .map_or(Ok(1800), str::parse)
-            .map_err(|e| format!("--budget-secs: {e}"))?,
-    );
-    let scratch = PathBuf::from(flag(args, "--scratch").unwrap_or("target/tmp/wtgate"));
+    let plan = flag(args, "--plan");
 
     let pr_units = discover::discover(&pr_tree).map_err(|e| e.to_string())?;
     let map = TreeSiteMap::new(&base_tree, &pr_tree, &pr_units);
-    let cmp = gate::compare(&base, &records, &map);
+    let a = gate::assess(&base, &first, &replays, &map)?;
+    let verdict = a.verdict();
+    let needed = a.needed();
 
     let mut report = String::new();
     let _ = writeln!(report, "## Wine conformance gate\n");
     let _ = writeln!(
         report,
-        "Compared {} test files with main's baseline ({} runs, {} files). {} candidate(s), {} missing.\n",
-        cmp.compared,
+        "Compared {} test files with main's baseline ({} runs, {} files). {} candidate(s), {} missing. {} shard replay(s) on each build so far.\n",
+        a.compared,
         base.runs,
         base.trials.len(),
-        cmp.candidates.len(),
-        cmp.missing.len()
+        a.judged.len(),
+        a.missing.len(),
+        replays.values().map(Vec::len).sum::<usize>(),
     );
-    let mut ok = true;
-    if !cmp.missing.is_empty() {
-        ok = false;
+    if !a.missing.is_empty() {
         let _ = writeln!(report, "### Tests that stopped running\n");
-        for t in &cmp.missing {
+        for t in &a.missing {
             let _ = writeln!(report, "- `{t}`");
         }
         report.push('\n');
     }
-    if !cmp.candidates.is_empty() {
-        let mut template = Config::from_env(Path::new("."), &scratch)?
-            .ok_or("set WINETEST_TREE to the PR tree")?;
-        template.known_failures.clear();
-        let base_display = std::env::var_os("WTGATE_BASE_DISPLAY").filter(|d| !d.is_empty());
-        let builds = Builds::new(&template, &base_tree, &pr_tree, &scratch, base_display)?;
-        let mut log = |line: &str| {
-            println!("{line}");
-            let _ = std::io::stdout().flush();
-        };
-        let confirmed = gate::confirm(&base, &builds, &map, cmp.candidates, budget, &mut log)?;
+    if !a.judged.is_empty() {
         let _ = writeln!(
             report,
             "| test file | what changed | PR bad | main bad | verdict |\n|---|---|---|---|---|"
         );
-        for c in &confirmed {
+        for (_, c) in &a.judged {
+            println!("{}", gate::describe(c));
             let verdict = match c.decision {
-                Some(Decision::Reject) => {
-                    ok = false;
-                    "**regression**"
-                }
-                Some(_) => "flaky on main too / not reproduced",
-                None => {
-                    ok = false;
-                    "**unresolved: time budget ran out**"
-                }
+                Some(Decision::Reject) if c.runs == 0 => "**new test file that does not pass**",
+                Some(Decision::Reject) => "**regression**",
+                Some(_) if c.pr_bad == 0 => "not reproduced",
+                Some(_) => "main does it as often",
+                None if plan.is_some() => "to be replayed",
+                None => "**unresolved: not enough replays**",
             };
             let _ = writeln!(
                 report,
@@ -151,11 +203,13 @@ fn check(args: &[String]) -> Result<bool, String> {
             );
         }
     }
-    let _ = writeln!(
-        report,
-        "\n**Result: {}**",
-        if ok { "no regressions" } else { "blocked" }
-    );
+    let result = match verdict {
+        Verdict::Pass => "no regressions",
+        Verdict::Block => "blocked",
+        Verdict::More if plan.is_some() => "replays needed",
+        Verdict::More => "blocked",
+    };
+    let _ = writeln!(report, "\n**Result: {result}**");
     print!("{report}");
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let _ = fs::OpenOptions::new()
@@ -164,7 +218,21 @@ fn check(args: &[String]) -> Result<bool, String> {
             .open(path)
             .and_then(|mut f| f.write_all(report.as_bytes()));
     }
-    Ok(ok)
+    if let Some(path) = plan {
+        let more = verdict == Verdict::More;
+        let json = serde_json::json!({
+            "verdict": match verdict {
+                Verdict::Pass => "pass",
+                Verdict::Block => "block",
+                Verdict::More => "more",
+            },
+            "shards": if more { needed.keys().cloned().collect() } else { Vec::new() },
+            "pairs": if more { needed.values().copied().max().unwrap_or(0) } else { 0 },
+        });
+        fs::write(path, json.to_string()).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(verdict != Verdict::Block);
+    }
+    Ok(verdict == Verdict::Pass)
 }
 
 fn escapes(args: &[String]) -> Result<bool, String> {
