@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use libtest_mimic::Arguments;
-use winetest_runner::run::{ensure_prefix, run_unit};
+use winetest_runner::run::{ensure_prefix, run_alone, run_unit};
 use winetest_runner::{Config, TestUnit, discover, trials};
 
 /// `wine <exe> <unit>` behaves according to the unit's name.
@@ -26,6 +26,18 @@ case "$UNIT" in
   freetype)  echo "Wine cannot find the FreeType font library." >&2; summary 0 failures; exit 0;;
   hang)      sleep 300 & echo $! > "$TMPDIR/orphan.pid"; sleep 300;;
   env)       env | sort > "$TMPDIR/env.txt"; pwd > "$TMPDIR/cwd.txt"; summary 0 failures; exit 0;;
+  key*)
+    # What the test files of one Wine module do: create a key of a fixed
+    # name, use it for a while, delete it, and expect nobody else to.
+    KEY="$WINEPREFIX/key"
+    if ! mkdir "$KEY" 2>/dev/null; then
+      echo "$UNIT.c:10: Test failed: the key is already there"; summary 1 failure; exit 1
+    fi
+    echo "$UNIT" > "$KEY/owner"; sleep 0.3
+    if [ "$(cat "$KEY/owner" 2>/dev/null)" != "$UNIT" ]; then
+      echo "$UNIT.c:20: Test failed: the key was deleted or replaced"; summary 1 failure; exit 1
+    fi
+    rm -rf "$KEY"; summary 0 failures; exit 0;;
 esac
 exit 99
 "#;
@@ -43,12 +55,16 @@ const UNITS: &[&str] = &[
 ];
 
 fn fake_tree(root: &Path) -> Config {
+    fake_tree_of(root, UNITS)
+}
+
+fn fake_tree_of(root: &Path, units: &[&str]) -> Config {
     let tree = root.join("tree");
     let tests = tree.join("dlls/fake/tests");
     fs::create_dir_all(tests.join("x86_64-windows")).unwrap();
     fs::create_dir_all(tree.join("server")).unwrap();
     fs::write(tests.join("x86_64-windows/fake_test.exe"), "").unwrap();
-    let list: String = UNITS
+    let list: String = units
         .iter()
         .map(|u| format!("    {{ \"{u}\", func_{u} }},\n"))
         .collect();
@@ -193,4 +209,136 @@ fn harness_names_and_ignores() {
         (1, 1, 5),
         "{c:?}"
     );
+}
+
+// Wine's test files share state on purpose (the registry key every file of
+// a module creates and deletes, the clipboard, the focus) and are written
+// to run one after another. Run side by side they fail in ways neither
+// does alone, and which ones depends on what was scheduled together.
+
+const KEYS: &[&str] = &["key1", "key2", "key3", "key4", "key5", "key6"];
+
+/// The control: the fake files do break each other when they overlap, so
+/// the next test is not passing by luck.
+#[test]
+fn test_files_sharing_state_break_each_other_when_they_overlap() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fake_tree_of(root.path(), KEYS);
+    ensure_prefix(&config).unwrap();
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = KEYS
+            .iter()
+            .map(|unit| s.spawn(|| run(&config, unit)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(results.iter().any(Result::is_err), "{results:?}");
+}
+
+/// The suite's own trials never overlap, however many the harness is told
+/// to run at once: the same files, four threads, every one passes.
+#[test]
+fn trials_sharing_state_do_not_interfere_at_any_thread_count() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fake_tree_of(root.path(), KEYS);
+    let args = Arguments {
+        test_threads: Some(4),
+        quiet: true,
+        ..Arguments::default()
+    };
+    let c = libtest_mimic::run(&args, trials(&config).unwrap());
+    assert_eq!(
+        (c.num_passed, c.num_failed),
+        (KEYS.len() as u64, 0),
+        "{c:?}"
+    );
+    for unit in KEYS {
+        let record = config
+            .scratch
+            .join(format!("records/x86_64-fake-{unit}.json"));
+        let record = fs::read_to_string(record).unwrap();
+        assert!(record.contains(r#""state":"pass""#), "{record}");
+    }
+}
+
+/// nextest starts every trial in a process of its own, and a second runner
+/// may be started on the same scratch directory: the lock holds between
+/// processes, not only between threads.
+#[test]
+fn a_trial_waits_for_a_test_file_another_process_is_running() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fake_tree_of(root.path(), KEYS);
+    fs::create_dir_all(&config.scratch).unwrap();
+    // Another process holding the lock, as a trial of another runner would.
+    let mut other = std::process::Command::new("flock")
+        .arg(config.scratch.join("run.lock"))
+        .args(["sh", "-c", "echo held; sleep 1"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = [0u8; 4];
+    std::io::Read::read_exact(other.stdout.as_mut().unwrap(), &mut held).unwrap();
+    let start = Instant::now();
+    let lock = run_alone(&config).unwrap();
+    assert!(
+        start.elapsed() > Duration::from_millis(500),
+        "took the lock while another process held it"
+    );
+    drop(lock);
+    assert!(other.wait().unwrap().success());
+}
+
+/// Waiting for another test file is not part of how long this one took.
+#[test]
+fn waiting_for_another_test_file_is_not_counted_as_running_time() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fake_tree_of(root.path(), KEYS);
+    let args = Arguments {
+        test_threads: Some(KEYS.len()),
+        quiet: true,
+        ..Arguments::default()
+    };
+    let c = libtest_mimic::run(&args, trials(&config).unwrap());
+    assert_eq!(c.num_failed, 0, "{c:?}");
+    for unit in KEYS {
+        let record = config
+            .scratch
+            .join(format!("records/x86_64-fake-{unit}.json"));
+        let record: winetest_runner::record::Record =
+            serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+        // Each sleeps 0.3s; the last of six waited 1.5s for the others.
+        assert!(record.duration_ms < 1200, "{unit}: {}", record.duration_ms);
+    }
+}
+
+/// nextest is told the same thing, in every profile, and has no list of
+/// test files that may or may not overlap: no rule there names a test.
+#[test]
+fn nextest_runs_one_test_file_at_a_time_and_names_none() {
+    let config = include_str!("../.config/nextest.toml");
+    let settings: Vec<&str> = config
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    let threads: Vec<&&str> = settings
+        .iter()
+        .filter(|l| l.starts_with("test-threads"))
+        .collect();
+    assert_eq!(threads, [&"test-threads = 1"], "one setting, inherited");
+    let default = settings
+        .iter()
+        .position(|l| *l == "[profile.default]")
+        .unwrap();
+    let next = settings[default + 1..]
+        .iter()
+        .position(|l| l.starts_with('['))
+        .map_or(settings.len(), |n| default + 1 + n);
+    assert!(settings[default..next].contains(&"test-threads = 1"));
+    for banned in ["overrides", "test-group", "filter", "threads-required"] {
+        assert!(
+            !settings.iter().any(|l| l.contains(banned)),
+            "{banned}: nextest.toml must not treat some test files differently"
+        );
+    }
 }

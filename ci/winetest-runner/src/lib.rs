@@ -1,6 +1,7 @@
 //! Runs Wine's conformance tests from a built tree as libtest trials, one
-//! per test file, so `cargo nextest` can schedule, time out, retry and
-//! report them. See README.md.
+//! per test file, so `cargo nextest` can select, shard, time out and
+//! report them. The test files themselves run one at a time
+//! ([`run::run_alone`]), as Wine's tests are written to. See README.md.
 
 pub mod config;
 pub mod discover;
@@ -31,6 +32,7 @@ pub fn trials(config: &Config) -> Result<Vec<Trial>, String> {
             let ignored = config.known_failures.contains(&name);
             let config = config.clone();
             Trial::test(name, move || {
+                let _alone = run::run_alone(&config).map_err(Failed::from)?;
                 run::ensure_prefix(&config).map_err(Failed::from)?;
                 let s = run::run_unit(&config, &unit).map_err(Failed::from)?;
                 println!(
