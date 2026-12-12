@@ -239,10 +239,12 @@ cannot pass rule 1, and that is deliberate: it needs the owner.
   Layer changed: how the suite is run, not how it is judged. One test
   file at a time (`run::run_alone`, `nextest.toml`), the list of modules
   that must not overlap deleted, and the wall time bought back with more
-  shards (`ci/SHARDS`: 4 to 8). The rule is the section "How the suite is
-  run". The gate's code and its canaries are untouched: the canaries
+  shards (`ci/SHARDS`: 4 to 8) and by sharing the replay machines out by
+  how long each shard takes (`gate::replay_jobs`). The rule is the
+  section "How the suite is run". The gate's code and its canaries are untouched: the canaries
   model state left in a prefix by the file before, which is still how
-  the suite runs.
+  the suite runs. `replay_jobs` decides which machine makes which
+  replay, and nothing about what a replay is or how it is judged.
 
   Canary first: `test_files_sharing_state_break_each_other_when_they_overlap`
   (`fake_wine.rs`) is the incident in the old runner's terms, six files

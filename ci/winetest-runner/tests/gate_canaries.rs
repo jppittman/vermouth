@@ -693,3 +693,26 @@ fn cli_failing_check_in_a_file_that_now_finishes_blocks() {
     let (code, plan) = cli.check(true);
     assert_eq!((code, plan["verdict"].as_str()), (1, Some("block")));
 }
+
+// The plan also says which CI job makes which replay. However they are
+// shared out, the jobs of a shard make exactly the replays it needs.
+#[test]
+fn cli_plan_shares_a_shards_replays_out_over_jobs() {
+    let mut cli = Cli::new(&[("a", "every4:3")], &[("a", "every4:0")]);
+    for round in [5, 15] {
+        let (_, plan) = cli.check(true);
+        assert_eq!(plan["pairs"], round);
+        let jobs = plan["jobs"].as_array().unwrap();
+        assert!(!jobs.is_empty() && jobs.len() <= 16, "{plan}");
+        assert!(jobs.iter().all(|j| j["shard"] == "0"), "{plan}");
+        let pairs: u64 = jobs.iter().map(|j| j["pairs"].as_u64().unwrap()).sum();
+        assert_eq!(pairs, round, "{plan}");
+        let mut numbers: Vec<u64> = jobs.iter().map(|j| j["job"].as_u64().unwrap()).collect();
+        numbers.dedup();
+        assert_eq!(numbers.len(), jobs.len(), "{plan}");
+        cli.replay(&plan);
+    }
+    let (code, plan) = cli.check(true);
+    assert_eq!((code, plan["verdict"].as_str()), (0, Some("pass")));
+    assert_eq!(plan["jobs"], serde_json::json!([]));
+}
