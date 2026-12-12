@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8591,6 +8592,36 @@ static void check_begin( struct check_snapshot *s, void *bits, int stride, int h
     else memcpy( s->before, s->base, s->size );
 }
 
+/* As check_begin, for rows top to bottom - 1 of dib (relative to its visible
+ * rectangle, like the primitives' coordinates), clamped to the bitmap. A
+ * primitive only writes inside the rows it is given, so copying those is
+ * enough, and keeps per-row primitives such as stretch_row from copying the
+ * whole bitmap on every call. */
+static void check_begin_rows( struct check_snapshot *s, const dib_info *dib, int top, int bottom )
+{
+    top = max( dib->rect.top + top, 0 );
+    bottom = min( dib->rect.top + bottom, dib->height );
+    if (top >= bottom)
+    {
+        check_begin( s, NULL, 0, 0 );
+        return;
+    }
+    check_begin( s, (BYTE *)dib->bits.ptr + (ptrdiff_t)top * dib->stride, dib->stride, bottom - top );
+}
+
+static void rects_rows( int num, const RECT *rc, int *top, int *bottom )
+{
+    int i;
+
+    *top = INT_MAX;
+    *bottom = INT_MIN;
+    for (i = 0; i < num; i++)
+    {
+        *top = min( *top, rc[i].top );
+        *bottom = max( *bottom, rc[i].bottom );
+    }
+}
+
 /* Called after the C run: keeps its result and restores the memory. */
 static void check_swap( struct check_snapshot *s )
 {
@@ -8619,23 +8650,25 @@ static void check_report( const char *name, const dib_info *dib, BOOL same )
                         (int)dib->red_mask, (int)dib->green_mask, (int)dib->blue_mask );
 }
 
-#define CHECK_DIB(name, dib, args) \
+#define CHECK_DIB(name, dib, args) CHECK_ROWS(name, dib, -(dib)->rect.top, (dib)->height, args)
+
+#define CHECK_ROWS(name, dib, top, bottom, args) \
     do { \
         const struct check_pair *p = check_pair_of( dib ); \
         struct check_snapshot s; \
-        check_begin( &s, (dib)->bits.ptr, (dib)->stride, (dib)->height ); \
+        check_begin_rows( &s, dib, top, bottom ); \
         p->c.name args; \
         check_swap( &s ); \
         p->rust->name args; \
         check_report( #name, dib, check_end( &s ) ); \
     } while (0)
 
-#define CHECK_RET(type, name, dib, args) \
+#define CHECK_RET(type, name, dib, top, bottom, args) \
     do { \
         const struct check_pair *p = check_pair_of( dib ); \
         struct check_snapshot s; \
         type ret_rust, ret_c; \
-        check_begin( &s, (dib)->bits.ptr, (dib)->stride, (dib)->height ); \
+        check_begin_rows( &s, dib, top, bottom ); \
         ret_c = p->c.name args; \
         check_swap( &s ); \
         ret_rust = p->rust->name args; \
@@ -8654,55 +8687,69 @@ static void check_report( const char *name, const dib_info *dib, BOOL same )
 
 static void check_solid_rects( const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor )
 {
-    CHECK_DIB( solid_rects, dib, (dib, num, rc, and, xor) );
+    int top, bottom;
+
+    rects_rows( num, rc, &top, &bottom );
+    CHECK_ROWS( solid_rects, dib, top, bottom, (dib, num, rc, and, xor) );
 }
 
 static void check_solid_line( const dib_info *dib, const POINT *start, const struct line_params *params,
                               DWORD and, DWORD xor )
 {
-    CHECK_DIB( solid_line, dib, (dib, start, params, and, xor) );
+    int end = start->y + params->length * params->y_inc;
+
+    CHECK_ROWS( solid_line, dib, min( start->y, end ) - 1, max( start->y, end ) + 2,
+                (dib, start, params, and, xor) );
 }
 
 static void check_pattern_rects( const dib_info *dib, int num, const RECT *rc, const POINT *origin,
                                  const dib_info *brush, const rop_mask_bits *bits )
 {
-    CHECK_DIB( pattern_rects, dib, (dib, num, rc, origin, brush, bits) );
+    int top, bottom;
+
+    rects_rows( num, rc, &top, &bottom );
+    CHECK_ROWS( pattern_rects, dib, top, bottom, (dib, num, rc, origin, brush, bits) );
 }
 
 static void check_copy_rect( const dib_info *dst, const RECT *rc, const dib_info *src,
                              const POINT *origin, int rop2, int overlap )
 {
-    CHECK_DIB( copy_rect, dst, (dst, rc, src, origin, rop2, overlap) );
+    CHECK_ROWS( copy_rect, dst, rc->top, rc->bottom, (dst, rc, src, origin, rop2, overlap) );
 }
 
 static void check_blend_rects( const dib_info *dst, int num, const RECT *rc, const dib_info *src,
                                const POINT *offset, BLENDFUNCTION blend )
 {
-    CHECK_DIB( blend_rects, dst, (dst, num, rc, src, offset, blend) );
+    int top, bottom;
+
+    rects_rows( num, rc, &top, &bottom );
+    CHECK_ROWS( blend_rects, dst, top, bottom, (dst, num, rc, src, offset, blend) );
 }
 
 static BOOL check_gradient_rect( const dib_info *dib, const RECT *rc, const TRIVERTEX *v, int mode )
 {
-    CHECK_RET( BOOL, gradient_rect, dib, (dib, rc, v, mode) );
+    /* the 32-bpp rectangle gradients write their first row even when empty */
+    CHECK_RET( BOOL, gradient_rect, dib, rc->top, max( rc->bottom, rc->top + 1 ), (dib, rc, v, mode) );
 }
 
 static void check_mask_rect( const dib_info *dst, const RECT *rc, const dib_info *src,
                              const POINT *origin, int rop2 )
 {
-    CHECK_DIB( mask_rect, dst, (dst, rc, src, origin, rop2) );
+    CHECK_ROWS( mask_rect, dst, rc->top, rc->bottom, (dst, rc, src, origin, rop2) );
 }
 
 static void check_draw_glyph( const dib_info *dst, const RECT *rc, const dib_info *glyph,
                               const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges )
 {
-    CHECK_DIB( draw_glyph, dst, (dst, rc, glyph, origin, text_pixel, ranges) );
+    CHECK_ROWS( draw_glyph, dst, rc->top, rc->bottom, (dst, rc, glyph, origin, text_pixel, ranges) );
 }
 
 static void check_draw_subpixel_glyph( const dib_info *dst, const RECT *rc, const dib_info *glyph,
                                        const POINT *origin, DWORD text_pixel,
                                        const struct font_gamma_ramp *gamma_ramp )
 {
-    CHECK_DIB( draw_subpixel_glyph, dst, (dst, rc, glyph, origin, text_pixel, gamma_ramp) );
+    CHECK_ROWS( draw_subpixel_glyph, dst, rc->top, rc->bottom,
+                (dst, rc, glyph, origin, text_pixel, gamma_ramp) );
 }
 
 static DWORD check_get_pixel( const dib_info *dib, int x, int y )
@@ -8756,14 +8803,16 @@ static void check_stretch_row( const dib_info *dst_dib, const POINT *dst_start,
                                const dib_info *src_dib, const POINT *src_start,
                                const struct stretch_params *params, int mode, BOOL keep_dst )
 {
-    CHECK_DIB( stretch_row, dst_dib, (dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst) );
+    CHECK_ROWS( stretch_row, dst_dib, dst_start->y, dst_start->y + 1,
+                (dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst) );
 }
 
 static void check_shrink_row( const dib_info *dst_dib, const POINT *dst_start,
                               const dib_info *src_dib, const POINT *src_start,
                               const struct stretch_params *params, int mode, BOOL keep_dst )
 {
-    CHECK_DIB( shrink_row, dst_dib, (dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst) );
+    CHECK_ROWS( shrink_row, dst_dib, dst_start->y, dst_start->y + 1,
+                (dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst) );
 }
 
 static void check_halftone( const dib_info *dst_dib, const struct bitblt_coords *dst,
