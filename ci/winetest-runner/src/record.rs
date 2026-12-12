@@ -96,6 +96,9 @@ pub enum Kind {
 /// disturb the location.
 pub fn classify(line: &str) -> Option<(String, Kind)> {
     let line = line.strip_suffix('\r').unwrap_or(line);
+    if let Some(m) = mismatch(line) {
+        return Some((m, Kind::Fail));
+    }
     let (file, rest) = line.split_once(':')?;
     let is_source = [".c", ".h", ".cpp"].iter().any(|ext| file.ends_with(ext))
         && !file.is_empty()
@@ -121,6 +124,19 @@ pub fn classify(line: &str) -> Option<(String, Kind)> {
         return None;
     };
     Some((format!("{file}:{num}"), kind))
+}
+
+/// A Rust module's check mode (`VERMOUTH_CHECK=1`) reporting that its
+/// result differs from the C code's:
+/// `0124:err:vermouth:check_report dib mismatch: solid_rects, 8`.
+/// The site is `vermouth:<module> mismatch: <what>`, without the pid and
+/// the reporting function, which say nothing about what differed.
+pub fn mismatch(line: &str) -> Option<String> {
+    let at = line.find("err:vermouth:")?;
+    let rest = &line[at + "err:vermouth:".len()..];
+    let (_function, what) = rest.split_once(' ')?;
+    what.contains(" mismatch: ")
+        .then(|| format!("vermouth:{}", what.trim_end()))
 }
 
 #[cfg(test)]
@@ -162,6 +178,20 @@ mod tests {
         assert_eq!(r.failures, 3);
         assert_eq!(r.skip_sites.len(), 1);
         assert_eq!((r.executed, r.todo, r.skipped), (9, 1, 1));
+    }
+
+    #[test]
+    fn check_mode_mismatch_is_a_failing_site() {
+        let out = "0124:err:vermouth:check_report dib mismatch: solid_rects, 8\n\
+            0124:err:vermouth:check_report dib mismatch: solid_rects, 8\n\
+            0124:err:vermouth:init something else entirely\n\
+            0100:font: 9 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.\n";
+        let r = Record::new("t".into(), "font", Exit::Code(0), out, Duration::ZERO);
+        assert_eq!(r.state, State::Pass);
+        assert_eq!(
+            r.fail_sites.into_iter().collect::<Vec<_>>(),
+            [("vermouth:dib mismatch: solid_rects, 8".to_string(), 2)]
+        );
     }
 
     #[test]

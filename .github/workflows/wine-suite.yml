@@ -38,6 +38,10 @@ jobs:
           path: ~/.cache/ccache
           key: ccache-linux-${{ github.sha }}
           restore-keys: ccache-linux-
+      # Before make, which starts several crates' cargo at once: without this
+      # each rustup proxy installs the pinned toolchain and they race.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install && cargo --version
       - name: Build
         run: |
           ccache -z -M 4G

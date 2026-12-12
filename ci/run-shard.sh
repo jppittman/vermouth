@@ -8,9 +8,7 @@ set -Eeuo pipefail
 tree=$1 scratch=$2 part=$3
 cd "$(dirname "$0")/winetest-runner"
 export WINETEST_TREE="$tree" WINETEST_SCRATCH="$scratch" WINETEST_KNOWN_FAILURES=/dev/null
-export WINETEST_DISPLAY="${WINETEST_DISPLAY:-:0}"
-[ -z "${XAUTHORITY:-}" ] || export WINETEST_ENV_XAUTHORITY="$XAUTHORITY"
-export WINETEST_ENV_PULSE_SERVER="unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+. ../wine-env.sh
 mkdir -p "$scratch"
 cargo nextest list --test wine --partition "hash:$part" --message-format oneline > "$scratch/list.txt"
 expected=$(grep -c 'winetest-runner::wine ' "$scratch/list.txt" || true)
@@ -27,7 +25,7 @@ for rec in "$scratch"/records/*.json; do
   trial=$(jq -r .trial "$rec")
   echo "$trial: $state, $(jq -r .failures "$rec") failures, $(jq -r .executed "$rec") executed"
   log="$scratch/logs/${trial//::/-}.log"
-  { grep -m8 -E ': Test failed: |unhandled exception|^wine: |^err:|in child process' "$log"; echo "    ... last lines:"; tail -n 30 "$log"; } 2>/dev/null | cut -c1-240 | sed 's/^/    /' || true
+  { grep -m8 -E ': Test failed: |unhandled exception|^wine: |err:|in child process' "$log"; echo "    ... last lines:"; tail -n 30 "$log"; } 2>/dev/null | cut -c1-240 | sed 's/^/    /' || true
 done
 echo "::endgroup::"
 got=$(find "$scratch/records" -name '*.json' 2>/dev/null | wc -l)

@@ -104,6 +104,22 @@ impl Config {
         }))
     }
 
+    /// Settings for running `tree` that take nothing from the environment.
+    pub fn for_tree(tree: &Path, scratch: &Path, timeout: Duration) -> Self {
+        Config {
+            tree: tree.to_path_buf(),
+            wine: tree.join("wine"),
+            scratch: scratch.to_path_buf(),
+            prefix: scratch.join("prefix"),
+            timeout,
+            winedebug: "-all".into(),
+            display: None,
+            report_flaky: false,
+            known_failures: BTreeSet::new(),
+            extra_env: Vec::new(),
+        }
+    }
+
     pub fn wineserver(&self) -> PathBuf {
         self.tree.join("server/wineserver")
     }

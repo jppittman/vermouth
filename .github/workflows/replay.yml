@@ -1,0 +1,89 @@
+# Replays shards of Wine's suite on the PR's build and on main's build for
+# the PR's base commit, for the gate to settle its candidates with (see
+# ci/replay-shard.sh and ci/winetest-runner/src/gate.rs). Each job replays
+# one shard `pairs`/4 times (rounded up) on each build in turn; four jobs
+# per shard share a round, so a round takes as long as its longest job.
+# (Four, so that all four shards' jobs start at once within the 20 jobs an
+# account may run at a time, with room for the rest of the PR's jobs.)
+#
+# Like wine-suite.yml, with `ci-ref` set the scripts come from that
+# commit's ci/.
+name: replay
+
+on:
+  workflow_call:
+    inputs:
+      ci-ref:
+        type: string
+        default: ""
+      base-run:
+        description: The main.yml run that holds main's build for the base commit.
+        type: string
+        required: true
+      shards:
+        description: JSON list of shard numbers.
+        type: string
+        required: true
+      pairs:
+        description: Replays each shard needs on each build.
+        type: string
+        required: true
+      round:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+        job: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ci
+            rust-toolchain.toml
+      - name: Use the trusted ci/
+        if: inputs.ci-ref != ''
+        run: ci/use-trusted-ci.sh "${{ inputs.ci-ref }}"
+      - name: Install dependencies
+        run: ci/build/apt-deps.sh
+      - uses: actions/download-artifact@v4
+        with: { name: tree-linux, path: dl/pr }
+      - uses: actions/download-artifact@v4
+        with:
+          name: tree-linux
+          path: dl/base
+          run-id: ${{ inputs.base-run }}
+          github-token: ${{ github.token }}
+      - name: Unpack both trees
+        run: |
+          for side in pr base; do
+            mkdir -p "$RUNNER_TEMP/$side" && zstd -dc "dl/$side/tree.tar.zst" | tar -xf - -C "$RUNNER_TEMP/$side"
+            rm "dl/$side/tree.tar.zst"
+          done
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-nextest }
+      - name: Start X and audio
+        run: ci/build/xorg-dummy.sh :0
+      - name: Replay shard ${{ matrix.shard }} of 4 on both builds
+        env:
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          ci/replay-shard.sh "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$RUNNER_TEMP/replays" \
+            "${{ matrix.shard }}/4" "$(( (PAIRS + 3) / 4 ))" "r${{ inputs.round }}-j${{ matrix.job }}" "${{ matrix.job }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replay-r${{ inputs.round }}-s${{ matrix.shard }}-j${{ matrix.job }}
+          path: ${{ runner.temp }}/replays
+          retention-days: 30
+          # A re-run of a failed job replaces what its first attempt left.
+          overwrite: true

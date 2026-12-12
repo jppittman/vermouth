@@ -1,0 +1,145 @@
+# The conformance verdict on a PR, from the records of its runs so far:
+# the suite's first run (wine-suite.yml), main's baseline for the base
+# commit (main.yml), and whatever replays have been made (replay.yml). See
+# ci/gate-check.sh.
+#
+# Not `final`: says whether candidates remain that need replays, of which
+# shards, and how many. `final`: anything still unsettled blocks, as does a
+# verdict that could not be computed. It runs nothing and is recomputed
+# from the records each time, so the final verdict does not depend on the
+# earlier ones having been right.
+name: gate-verdict
+
+on:
+  workflow_call:
+    inputs:
+      ci-ref:
+        description: The commit whose ci/ judges; empty for the PR's own (gate-only PRs).
+        type: string
+        default: ""
+      base:
+        type: string
+        required: true
+      final:
+        type: boolean
+        default: false
+    outputs:
+      more:
+        value: ${{ jobs.verdict.outputs.more }}
+      shards:
+        value: ${{ jobs.verdict.outputs.shards }}
+      pairs:
+        value: ${{ jobs.verdict.outputs.pairs }}
+      base-run:
+        value: ${{ jobs.verdict.outputs.base-run }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verdict:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      more: ${{ steps.check.outputs.more }}
+      shards: ${{ steps.check.outputs.shards }}
+      pairs: ${{ steps.check.outputs.pairs }}
+      base-run: ${{ steps.base.outputs.run }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ inputs.base }}
+    steps:
+      # Both checkouts are read for test sources (a failing line is followed
+      # through the PR's edits); one of them supplies ci/.
+      - uses: actions/checkout@v4
+        with: { path: pr-src }
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.base }}", path: base-src }
+
+      - name: Find main's results for the base commit
+        id: base
+        run: |
+          # Any main.yml run for exactly this commit (push or a manual re-run)
+          # whose `baseline` job succeeded. (The run as a whole may be red, e.g.
+          # after an escape; the PR fixing that must still be judged.) Wait
+          # while one is still going.
+          ok=
+          for i in $(seq 90); do
+            # Unreadable (e.g. main.yml not on main yet) reads as "no runs";
+            # that is safe because the bootstrap check below still requires
+            # the base to predate the gate.
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?head_sha=$BASE&per_page=20" --jq '.workflow_runs' 2>/dev/null || echo '[]')
+            for id in $(jq -r '.[].id' <<<"$runs"); do
+              done_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "baseline" and .conclusion == "success")] | length')
+              if [ "$done_ok" -gt 0 ]; then ok=$id; break; fi
+            done
+            [ -n "$ok" ] && break
+            busy=$(jq -r 'map(select(.status != "completed")) | length' <<<"$runs")
+            [ "$busy" -gt 0 ] || break
+            echo "main.yml for $BASE still running; waiting"; sleep 60
+          done
+          if [ -n "$ok" ]; then echo "run=$ok" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ -e base-src/ci/winetest-runner/src/gate.rs ]; then
+            echo "::error::main has no successful main.yml run for $BASE. Run main.yml for that commit (Actions > main > Run workflow) and re-run this check."
+            exit 1
+          fi
+          echo "bootstrap=1" >> "$GITHUB_OUTPUT"
+          echo "::notice::Bootstrap: the base commit predates the gate, so there is no baseline. Conformance is not compared for this PR; every other job still had to pass."
+
+      - name: Choose the ci/ that judges
+        id: ci
+        if: steps.base.outputs.bootstrap != '1'
+        run: |
+          if [ -n "${{ inputs.ci-ref }}" ]; then ci=base-src/ci; else ci=pr-src/ci; fi
+          if [ ! -x "$ci/replay-shard.sh" ]; then
+            echo "::error::The base commit's ci/ predates this workflow. Merge main into the PR branch and push."
+            exit 1
+          fi
+          echo "dir=$ci" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with: { pattern: records-r1-s*, path: dl/records }
+      # No replays yet is not an error here: the verdict then says so.
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        continue-on-error: true
+        with: { pattern: replay-r*, path: dl/replays }
+      - uses: actions/download-artifact@v4
+        if: steps.base.outputs.bootstrap != '1'
+        with:
+          name: baseline
+          path: dl/baseline
+          run-id: ${{ steps.base.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Lay out the records
+        if: steps.base.outputs.bootstrap != '1'
+        run: |
+          # records/<shard>/: the first run. replays/<shard>/<replay>/{pr,base}/.
+          mkdir -p records replays
+          for d in dl/records/records-r1-s*; do
+            mkdir -p "records/${d##*-s}" && cp "$d"/records/*.json "records/${d##*-s}/"
+          done
+          for d in dl/replays/replay-r*-s*-j*; do
+            [ -d "$d" ] || continue
+            shard=${d##*-s}; shard=${shard%%-*}
+            mkdir -p "replays/$shard" && cp -r "$d"/*/ "replays/$shard/"
+          done
+          echo "first run: $(find records -name '*.json' | wc -l) records in $(ls records | wc -l) shards"
+          echo "replays: $(find replays -mindepth 2 -maxdepth 2 -type d | wc -l)"
+      - name: Verdict
+        id: check
+        run: |
+          if [ "${{ steps.base.outputs.bootstrap }}" = 1 ]; then echo "more=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          args=("$PWD/dl/baseline/baseline.json" "$PWD/records" "$PWD/base-src" "$PWD/pr-src" "$PWD/replays")
+          if [ "${{ inputs.final }}" = true ]; then
+            exec "${{ steps.ci.outputs.dir }}/gate-check.sh" "${args[@]}"
+          fi
+          "${{ steps.ci.outputs.dir }}/gate-check.sh" "${args[@]}" "$PWD/plan.json"
+          cat plan.json; echo
+          {
+            echo "more=$(jq -r '.verdict == "more"' plan.json)"
+            echo "shards=$(jq -c '.shards' plan.json)"
+            echo "pairs=$(jq -r '.pairs' plan.json)"
+          } >> "$GITHUB_OUTPUT"
