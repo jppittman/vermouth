@@ -104,8 +104,10 @@ pub fn pixel_to_colorref(dib: &Dib, pixel: u32) -> u32 {
     swap_rb(index_rgb(dib, pixel))
 }
 
-/// blend_rects_8: AlphaBlend onto a palette DIB, back through the table.
+/// blend_rects_8, _4 and _1: AlphaBlend onto a palette DIB, back through
+/// the table.
 pub fn blend_rects(dst: &Dib, rects: &[RECT], src: &Dib, offset: &POINT, blend: &BLENDFUNCTION) {
+    let mono = dst.info.bit_count == 1;
     for rc in rects {
         let w = width(rc).max(0) as usize;
         let (mut s, mut d) = (vec![0u32; w], vec![0u32; w]);
@@ -115,7 +117,12 @@ pub fn blend_rects(dst: &Dib, rects: &[RECT], src: &Dib, offset: &POINT, blend: 
             for (dp, &sp) in d.iter_mut().zip(s.iter()) {
                 let rgb = index_rgb(dst, *dp);
                 let v = blend_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, sp, blend);
-                *dp = rgb_to_index_5bit(dst.colors, v >> 16, v >> 8, v);
+                *dp = if mono {
+                    // blend_rects_1 matches exactly, and any non-zero index is 1.
+                    (rgb_to_index(dst.colors, (v >> 16) as u8, (v >> 8) as u8, v as u8) != 0) as u32
+                } else {
+                    rgb_to_index_5bit(dst.colors, v >> 16, v >> 8, v)
+                };
             }
             dst.write(rc.left, y, &d);
         }
@@ -215,28 +222,44 @@ fn color_tables_match(d1: &Dib, d2: &Dib) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eq(x, y))
 }
 
-/// convert_to_8: copies `src_rect` of any DIB into the top-left of an
-/// 8-bpp DIB. Direct colours go through the 5-bit lookup; palette colours
-/// are matched exactly, per source table entry.
-pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT) {
+/// For a palette source, the destination index of each source index,
+/// matched exactly per table entry (DIBINDEX entries kept for 1-bpp
+/// sources).
+fn index_map(dst: &Dib, src: &Dib) -> Vec<u32> {
+    let bpp = src.info.bit_count;
+    (0..1usize << bpp)
+        .map(|k| {
+            let q = src.colors.get(k).copied().unwrap_or_default();
+            let index = || rgbquad_to_index(dst.colors, &q);
+            if bpp == 1 {
+                filter_dibindex(&q, index)
+            } else {
+                index()
+            }
+        })
+        .collect()
+}
+
+/// convert_to_8, _4 and _1: copies `src_rect` of any DIB into the top-left
+/// of a palette DIB.
+pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT, dither: bool) {
+    match dst.info.bit_count {
+        8 => convert_to_8(dst, src, src_rect),
+        4 => convert_to_4(dst, src, src_rect),
+        1 => convert_to_1(dst, src, src_rect, dither),
+        _ => {}
+    }
+}
+
+/// Direct colours go through the 5-bit lookup; palette colours are matched
+/// exactly, per source table entry.
+fn convert_to_8(dst: &Dib, src: &Dib, src_rect: &RECT) {
     let w = width(src_rect).max(0);
     let si = src.info;
     let mut row = vec![0u32; w as usize];
-    let map: Option<Vec<u32>> = match si.bit_count {
+    let map = match si.bit_count {
         8 if color_tables_match(dst, src) => None,
-        8 | 4 | 1 => Some(
-            (0..1usize << si.bit_count)
-                .map(|k| {
-                    let q = src.colors.get(k).copied().unwrap_or_default();
-                    let index = || rgbquad_to_index(dst.colors, &q);
-                    if si.bit_count == 1 {
-                        filter_dibindex(&q, index)
-                    } else {
-                        index()
-                    }
-                })
-                .collect(),
-        ),
+        8 | 4 | 1 => Some(index_map(dst, src)),
         _ => None,
     };
     let direct = si.bit_count > 8;
@@ -258,19 +281,149 @@ pub fn convert_to(dst: &Dib, src: &Dib, src_rect: &RECT) {
     }
 }
 
-/// halftone_8: as the direct-colour halftone, reading colours through the
-/// source table (entries past `color_table_size` are black, as in C) and
-/// matching the result against the destination table.
+/// Writes a packed row as the sub-byte convert_to_* functions do: `bytes`
+/// from the byte holding the DIB's first visible pixel, then `pad` zero
+/// bytes.
+fn write_packed_row(dst: &Dib, y: i32, mut bytes: Vec<u8>, pad: i32) {
+    bytes.resize(bytes.len() + pad.max(0) as usize, 0);
+    let first = (dst.col(0) as i64 * dst.info.bit_count as i64) / 8;
+    dst.surf.write_bytes(dst.row(y), first as isize, &bytes);
+}
+
+/// Every colour matched exactly. Pixels pack from the high nibble of the
+/// first byte, each even one clearing its byte's low nibble.
+fn convert_to_4(dst: &Dib, src: &Dib, src_rect: &RECT) {
+    let w = width(src_rect).max(0);
+    let si = src.info;
+    let pad = ((dst.info.width + 7) & !7) / 2 - (w + 1) / 2;
+    // Same table, starting on a byte: copy the bytes.
+    let raw = si.bit_count == 4
+        && color_tables_match(dst, src)
+        && src.col(src_rect.left).rem_euclid(2) == 0;
+    let map = (si.bit_count <= 8).then(|| index_map(dst, src));
+    let mut row = vec![0u32; w as usize];
+    let mut scratch = Vec::new();
+    for (i, y) in (src_rect.top..src_rect.bottom).enumerate() {
+        let mut bytes = vec![0u8; ((w + 1) / 2) as usize];
+        if raw {
+            let first = src.col(src_rect.left) as isize / 2;
+            src.surf.read_bytes(src.row(y), first, &mut bytes);
+        } else {
+            if let Some(map) = &map {
+                src.read(src_rect.left, y, &mut row);
+                row.iter_mut().for_each(|p| *p = map[*p as usize]);
+            } else {
+                crate::prim::src_row_to_8888(src, src_rect.left, y, &mut row, &mut scratch);
+                for p in row.iter_mut() {
+                    *p = rgb_to_index(dst.colors, (*p >> 16) as u8, (*p >> 8) as u8, *p as u8);
+                }
+            }
+            for (k, &v) in row.iter().enumerate() {
+                let b = &mut bytes[k / 2];
+                *b = if k % 2 == 1 {
+                    (v as u8 & 0x0f) | (*b & 0xf0)
+                } else {
+                    (v << 4) as u8
+                };
+            }
+        }
+        write_packed_row(dst, i as i32, bytes, pad);
+    }
+}
+
+/// rgb_to_pixel_mono(): 0xff or 0 for a 1-bpp destination. With a one-entry
+/// table only the background colour (as a raw pixel) maps to 1; otherwise
+/// the colour is matched, after a 16x16 ordered dither to black or white
+/// if `dither` is set.
+#[allow(clippy::too_many_arguments)]
+fn rgb_to_mono(
+    dst: &Dib,
+    dither: bool,
+    x: i32,
+    y: i32,
+    src_pixel: u32,
+    bg_pixel: u32,
+    (mut r, mut g, mut b): (u8, u8, u8),
+) -> u32 {
+    let ret = if dst.info.color_table_size != 1 {
+        if dither {
+            let grey = (30 * r as u32 + 59 * g as u32 + 11 * b as u32) / 100;
+            let d = BAYER_16X16[y.rem_euclid(16) as usize][x.rem_euclid(16) as usize] as u32;
+            let v = if grey + d > 255 { 255 } else { 0 };
+            (r, g, b) = (v, v, v);
+        }
+        rgb_to_index(dst.colors, r, g, b)
+    } else {
+        (src_pixel == bg_pixel) as u32
+    };
+    if ret != 0 { 0xff } else { 0 }
+}
+
+fn split(rgb: u32) -> (u8, u8, u8) {
+    ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// Pixels pack from the high bit of the first byte; each byte is cleared as
+/// its first pixel is written. A pixel's value is used as a byte mask, as in
+/// C, which matters only for DIBINDEX entries of 1-bpp sources.
+fn convert_to_1(dst: &Dib, src: &Dib, src_rect: &RECT, dither: bool) {
+    let w = width(src_rect).max(0);
+    let si = src.info;
+    let pad = ((dst.info.width + 31) & !31) / 8 - (w + 7) / 8;
+    let bg = dst.colors.first().copied().unwrap_or_default();
+    let m = crate::pixel::Masks::of(si);
+    let bg_pixel = filter_dibindex(&bg, || match si.bit_count {
+        32 | 16 => m.encode(bg.rgbRed as u32, bg.rgbGreen as u32, bg.rgbBlue as u32),
+        24 => bg.rgbRed as u32 | (bg.rgbGreen as u32) << 8 | (bg.rgbBlue as u32) << 16,
+        _ => rgbquad_to_index(src.colors, &bg),
+    });
+    let mut row = vec![0u32; w as usize];
+    for (i, y) in (src_rect.top..src_rect.bottom).enumerate() {
+        src.read(src_rect.left, y, &mut row);
+        let mut bytes = vec![0u8; ((w + 7) / 8) as usize];
+        for (k, &raw) in row.iter().enumerate() {
+            let x = src_rect.left + k as i32;
+            let val = match si.bit_count {
+                32 | 16 => rgb_to_mono(dst, dither, x, y, raw, bg_pixel, split(m.decode(raw))),
+                24 => rgb_to_mono(dst, dither, x, y, swap_rb(raw), bg_pixel, split(raw)),
+                _ => {
+                    let q = src.colors.get(raw as usize).copied().unwrap_or_default();
+                    let rgb = (q.rgbRed, q.rgbGreen, q.rgbBlue);
+                    let mono = || rgb_to_mono(dst, dither, x, y, raw, bg_pixel, rgb);
+                    if si.bit_count == 1 {
+                        filter_dibindex(&q, mono)
+                    } else {
+                        mono()
+                    }
+                }
+            };
+            let mask = 0x80u8 >> (k % 8);
+            let b = &mut bytes[k / 8];
+            *b = (*b & !mask) | (val as u8 & mask);
+        }
+        write_packed_row(dst, i as i32, bytes, pad);
+    }
+}
+
+/// halftone_8, _4 and _1: as the direct-colour halftone, reading colours
+/// through the source table (entries past `color_table_size` are black, as
+/// in C) and matching the result against the destination table.
 pub fn halftone(dst: &Dib, dc: &bitblt_coords, src: &Dib, sc: &bitblt_coords) {
     let size = src.info.color_table_size;
-    halftone_with(
-        dst,
-        dc,
-        src,
-        sc,
-        |p| if p < size { index_rgb(src, p) } else { 0 },
-        |r, g, b| rgb_to_index(dst.colors, r as u8, g as u8, b as u8),
-    )
+    let to_rgb = |p: u32| if p < size { index_rgb(src, p) } else { 0 };
+    if dst.info.bit_count == 1 {
+        let bg = dst.colors.first().copied().unwrap_or_default();
+        let colorref = |r: u8, g: u8, b: u8| r as u32 | (g as u32) << 8 | (b as u32) << 16;
+        let bg_pixel = filter_dibindex(&bg, || colorref(bg.rgbRed, bg.rgbGreen, bg.rgbBlue));
+        halftone_with(dst, dc, src, sc, to_rgb, |r, g, b| {
+            let (r, g, b) = (r as u8, g as u8, b as u8);
+            rgb_to_mono(dst, false, 0, 0, colorref(r, g, b), bg_pixel, (r, g, b))
+        })
+    } else {
+        halftone_with(dst, dc, src, sc, to_rgb, |r, g, b| {
+            rgb_to_index(dst.colors, r as u8, g as u8, b as u8)
+        })
+    }
 }
 
 /// The AND and XOR masks raster operation `rop` gives pixel `s`
@@ -280,23 +433,66 @@ fn rop_and_xor(rop: u32, s: u32) -> (u32, u32) {
     (rop2(rop, !0, s) ^ xor, xor)
 }
 
-/// create_dither_masks_8: an 8x8 ordered dither of `color` over the 27
-/// colours of the default 256-colour table that are 0, 0x80 or 0xff in each
-/// channel (or near), combined with `rop`.
-pub fn create_dither_masks(and: &Surface, xor: &Surface, rop: u32, color: u32) {
-    const MAPPING: [u8; 27] = [
+/// create_dither_masks_8, _4 and _1: an 8x8 ordered dither of `color`,
+/// combined with `rop`. 8 and 4 bpp dither over the 27 colours of the
+/// default table nearest to 0, 0x80 and 0xff in each channel; 1 bpp dithers
+/// grey to black or white.
+pub fn create_dither_masks(and: &Surface, xor: &Surface, bpp: i32, rop: u32, color: u32) {
+    const MAPPING_8: [u8; 27] = [
         0, 4, 252, 2, 6, 224, 250, 184, 254, 1, 5, 196, 3, 248, 228, 60, 188, 244, 249, 135, 253,
         39, 167, 231, 251, 191, 255,
     ];
+    const MAPPING_4: [u8; 27] = [
+        0, 4, 12, 2, 6, 6, 10, 6, 14, 1, 5, 5, 3, 7, 8, 3, 8, 8, 9, 5, 13, 3, 8, 8, 11, 8, 15,
+    ];
+    let level = |v: u32, d: u8| ((v & 0xff).div_ceil(2) + d as u32) / 64;
+    let pixel = |map: &[u8; 27], d: u8| {
+        map[(level(color, d) * 9 + level(color >> 8, d) * 3 + level(color >> 16, d)) as usize]
+            as u32
+    };
+    let grey =
+        (30 * (color & 0xff) + 59 * ((color >> 8) & 0xff) + 11 * ((color >> 16) & 0xff) + 200)
+            / 400;
     for (y, bayer) in BAYER_8X8.iter().enumerate() {
-        let (mut a, mut o) = ([0u32; 8], [0u32; 8]);
-        for x in 0..8 {
-            let c = |v: u32| ((v & 0xff).div_ceil(2) + bayer[x] as u32) / 64;
-            let pixel = MAPPING[(c(color) * 9 + c(color >> 8) * 3 + c(color >> 16)) as usize];
-            (a[x], o[x]) = rop_and_xor(rop, pixel as u32);
+        let y = y as i32;
+        match bpp {
+            8 => {
+                let (mut a, mut o) = ([0u32; 8], [0u32; 8]);
+                for x in 0..8 {
+                    (a[x], o[x]) = rop_and_xor(rop, pixel(&MAPPING_8, bayer[x]));
+                }
+                and.write_px(y, 0, 8, &a);
+                xor.write_px(y, 0, 8, &o);
+            }
+            4 => {
+                // Like C, an odd pixel ORs its whole byte-wide mask in.
+                let (mut a, mut o) = ([0u8; 4], [0u8; 4]);
+                for x in 0..8 {
+                    let (av, ov) = rop_and_xor(rop, pixel(&MAPPING_4, bayer[x]));
+                    if x % 2 == 1 {
+                        a[x / 2] |= av as u8;
+                        o[x / 2] |= ov as u8;
+                    } else {
+                        a[x / 2] = (av << 4) as u8;
+                        o[x / 2] = (ov << 4) as u8;
+                    }
+                }
+                and.write_bytes(y, 0, &a);
+                xor.write_bytes(y, 0, &o);
+            }
+            1 => {
+                let (mut a, mut o) = (0u8, 0u8);
+                for (x, &d) in bayer.iter().enumerate() {
+                    let v = if grey + d as u32 > 63 { 0xff } else { 0 };
+                    let (av, ov) = rop_and_xor(rop, v);
+                    a |= av as u8 & (0x80 >> x);
+                    o |= ov as u8 & (0x80 >> x);
+                }
+                and.write_bytes(y, 0, &[a]);
+                xor.write_bytes(y, 0, &[o]);
+            }
+            _ => {}
         }
-        and.write_px(y as i32, 0, 8, &a);
-        xor.write_px(y as i32, 0, 8, &o);
     }
 }
 
