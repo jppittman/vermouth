@@ -187,6 +187,9 @@ fn check(args: &[String]) -> Result<bool, String> {
                 Some(Decision::Reject) if c.runs == 0 => "**new test file that does not pass**",
                 Some(Decision::Reject) => "**regression**",
                 Some(_) if c.pr_bad == 0 => "not reproduced",
+                Some(_) if c.base_runs < c.runs => {
+                    "main seldom got as far; what did, does it as often"
+                }
                 Some(_) => "main does it as often",
                 None if plan.is_some() => "to be replayed",
                 None => "**unresolved: not enough replays**",
@@ -199,7 +202,20 @@ fn check(args: &[String]) -> Result<bool, String> {
                 c.pr_bad,
                 c.runs,
                 c.base_bad,
-                c.runs
+                c.base_runs
+            );
+        }
+    }
+    if !a.newly_finished.is_empty() {
+        let _ = writeln!(
+            report,
+            "\n### Finished here, never on main\n\nNo run of main's build got to the end of these, so their todo checks and skips have nothing to be compared with. They are not held against the PR and become main's baseline when it merges. Failing checks are judged as everywhere else.\n"
+        );
+        for n in &a.newly_finished {
+            let _ = writeln!(
+                report,
+                "- `{}`: {} checks, {} todo, {} skip site(s)",
+                n.trial, n.executed, n.todo, n.skips
             );
         }
     }
