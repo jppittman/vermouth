@@ -6,15 +6,20 @@
 //! into the envelope of what each test file did there: its states, failing
 //! sites and how often each failed, failure, executed and todo counts, and
 //! skips. A run outside that envelope raises [`Signal`]s, and a PR run with
-//! any signal is a *candidate*. Candidates are re-run on both builds side
-//! by side, and rejected only when the PR build shows the same signal and
-//! main's build does not ([`decide`]). Nothing in here knows any test by
+//! any signal is a *candidate*.
+//!
+//! A candidate is only a suspicion: main's runs differ from each other, so
+//! one more run of anything lands outside the envelope of three somewhere.
+//! It is settled by *replays*: the candidate's whole shard run again on
+//! both builds, exactly as the suite runs it ([`Pair`]). The PR is blamed
+//! only when its build shows the candidate's signals more often than
+//! main's does, replay for replay ([`decide`]). The verdict is a pure
+//! function of records ([`assess`]). Nothing in here knows any test by
 //! name: every rule applies to every trial alike.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -247,6 +252,17 @@ impl TreeSiteMap {
         }
     }
 
+    /// The test directory of a trial in a tree that is not built (a plain
+    /// checkout has no test executables to discover): the layout
+    /// [`discover`] reads, from the trial's module.
+    fn source_dir(&self, trial: &str) -> Option<PathBuf> {
+        let module = trial.split("::").nth(1)?;
+        ["dlls", "programs"]
+            .iter()
+            .map(|top| Path::new(top).join(module).join("tests"))
+            .find(|dir| self.pr_tree.join(dir).is_dir())
+    }
+
     /// PR line -> base line for one source file; `None` if it differs in
     /// a way that cannot be read (missing on one side). Identity when equal.
     fn line_map(&self, rel: &Path) -> Option<HashMap<usize, usize>> {
@@ -288,7 +304,12 @@ impl SiteMap for TreeSiteMap {
         else {
             return Some(site.to_owned());
         };
-        let Some(dir) = self.test_dirs.get(trial) else {
+        let Some(dir) = self
+            .test_dirs
+            .get(trial)
+            .cloned()
+            .or_else(|| self.source_dir(trial))
+        else {
             return Some(site.to_owned());
         };
         // A site in a file we cannot find (a shared header elsewhere) keeps
@@ -399,42 +420,42 @@ pub fn escapes(
     out
 }
 
-/// Re-runs needed before a verdict, per side.
+/// Replays of a shard on each build before a verdict: a first look, and
+/// the most that are ever run.
 pub const FIRST_ROUND: u32 = 5;
 pub const SECOND_ROUND: u32 = 20;
-/// One-sided Fisher exact p-value below which a mixed result rejects.
+/// One-sided Fisher exact p-value below which the PR is blamed.
 pub const P_REJECT: f64 = 0.01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Reject,
     Clear,
-    /// Run more: the first round was mixed.
+    /// Not settled yet: replay more.
     More,
 }
 
-/// The verdict on `pr_bad` of `n` PR runs against `base_bad` of `n` main
-/// runs showing the problem.
+/// The verdict on `pr_bad` of `n` PR replays against `base_bad` of `n`
+/// main replays showing the problem. One rule at every `n`:
 ///
-/// - First round: all PR runs bad and no main run bad rejects
-///   (p = 0.004); no PR run bad clears; anything else runs more.
-/// - Second round: main never showed it (in the baseline, by definition,
-///   nor in any re-run) and the PR showed it at least twice: reject.
-///   Otherwise a one-sided Fisher exact test at [`P_REJECT`].
+/// - Reject when a one-sided Fisher exact test says the PR build shows it
+///   more often than main's, at [`P_REJECT`]. 5 of 5 against 0 of 5 is
+///   p = 0.004, so a deterministic regression rejects on the first look.
+/// - Clear when the first look never reproduced it on the PR build, or
+///   when all [`SECOND_ROUND`] replays are in and the test does not reject.
+/// - Otherwise replay more.
+///
+/// There is no shortcut for "main never showed it": 2 of 20 against 0 of
+/// 20 is what a test that fails one run in fifteen does on identical
+/// builds one time in ten. The tests hold this rule to a false-block rate
+/// under 1% at every flake rate.
 pub fn decide(n: u32, pr_bad: u32, base_bad: u32) -> Decision {
-    if n < SECOND_ROUND {
-        return if pr_bad == n && base_bad == 0 {
-            Decision::Reject
-        } else if pr_bad == 0 {
-            Decision::Clear
-        } else {
-            Decision::More
-        };
-    }
-    if (base_bad == 0 && pr_bad >= 2) || fisher_greater(pr_bad, n, base_bad, n) < P_REJECT {
+    if fisher_greater(pr_bad, n, base_bad, n) < P_REJECT {
         Decision::Reject
-    } else {
+    } else if n >= SECOND_ROUND || (n >= FIRST_ROUND && pr_bad == 0) {
         Decision::Clear
+    } else {
+        Decision::More
     }
 }
 
@@ -455,20 +476,167 @@ fn ln_fact(n: u32) -> f64 {
     (1..=n).map(|i| (i as f64).ln()).sum()
 }
 
-/// Outcome of confirming one candidate.
+/// One replay: a whole shard run once on each build, the way the suite
+/// runs it (same test files side by side, one fresh prefix shared by all
+/// of them), one build after the other on the same machine.
+///
+/// A candidate is never re-run on its own. What a test file does depends
+/// on what runs next to it and before it in the same prefix, so a re-run
+/// in isolation answers a different question: it cannot reproduce a
+/// failure that needs the neighbours (and so would clear a real
+/// regression), and it fails in ways the suite never does.
+#[derive(Debug, Clone, Default)]
+pub struct Pair {
+    pub pr: BTreeMap<String, Record>,
+    pub base: BTreeMap<String, Record>,
+}
+
+/// Where one candidate stands after the replays so far.
 #[derive(Debug, Clone)]
 pub struct Confirmed {
     pub candidate: Candidate,
     pub runs: u32,
     pub pr_bad: u32,
     pub base_bad: u32,
-    /// `None` when the time budget ran out first.
+    /// `None`: not settled by the replays so far.
     pub decision: Option<Decision>,
 }
 
-/// Two builds to re-run candidates on, each with its own prefix,
-/// wineserver and (with `base_display`) X display, so runs going on at the
-/// same time cannot steal each other's windows or focus.
+impl Confirmed {
+    /// Replays still needed to settle this candidate.
+    pub fn needed(&self) -> u32 {
+        match self.decision {
+            Some(_) => 0,
+            None if self.runs < FIRST_ROUND => FIRST_ROUND - self.runs,
+            None => SECOND_ROUND.saturating_sub(self.runs),
+        }
+    }
+}
+
+/// Counts, over `pairs`, the replays in which each build showed one of
+/// the candidate's signals, and decides.
+pub fn judge(
+    base: &Baseline,
+    map: &dyn SiteMap,
+    candidate: &Candidate,
+    pairs: &[Pair],
+) -> Result<Confirmed, String> {
+    let mut done = Confirmed {
+        candidate: candidate.clone(),
+        runs: 0,
+        pr_bad: 0,
+        base_bad: 0,
+        decision: None,
+    };
+    let trial = &candidate.trial;
+    let Some(seen) = base.trials.get(trial) else {
+        // A test file main does not have: it must pass on its own.
+        done.decision = Some(Decision::Reject);
+        return Ok(done);
+    };
+    for pair in pairs {
+        let record = |side: &BTreeMap<String, Record>, name: &str| {
+            side.get(trial)
+                .cloned()
+                .ok_or(format!("{trial}: no record in a replay of {name}'s build"))
+        };
+        let (pr, main) = (record(&pair.pr, "the PR")?, record(&pair.base, "main")?);
+        done.runs += 1;
+        let pr_signals = signals(&pr, Some(seen), &|s| map_site(map, trial, s));
+        let base_signals = signals(&main, Some(seen), &|s| s.to_owned());
+        done.pr_bad += candidate.shown_by(&pr_signals) as u32;
+        done.base_bad += candidate.shown_by(&base_signals) as u32;
+    }
+    done.decision = match decide(done.runs, done.pr_bad, done.base_bad) {
+        Decision::More => None,
+        d => Some(d),
+    };
+    Ok(done)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Block,
+    /// Candidates remain that the replays so far do not settle.
+    More,
+}
+
+/// The gate's whole view of a PR: a pure function of records.
+#[derive(Debug, Default)]
+pub struct Assessment {
+    pub compared: usize,
+    /// Trials main ran that the PR did not.
+    pub missing: Vec<String>,
+    /// Every candidate with the shard it ran in.
+    pub judged: Vec<(String, Confirmed)>,
+}
+
+impl Assessment {
+    pub fn verdict(&self) -> Verdict {
+        let decisions = || self.judged.iter().map(|(_, c)| c.decision);
+        if !self.missing.is_empty() || decisions().any(|d| d == Some(Decision::Reject)) {
+            Verdict::Block
+        } else if decisions().any(|d| d.is_none()) {
+            Verdict::More
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    /// Per shard with unsettled candidates, how many more replays settle
+    /// the one that needs most.
+    pub fn needed(&self) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for (shard, c) in &self.judged {
+            if c.needed() > 0 {
+                let n = out.entry(shard.clone()).or_insert(0);
+                *n = c.needed().max(*n);
+            }
+        }
+        out
+    }
+}
+
+/// Judges a PR from records alone: its first full run (`first`, by shard)
+/// against main's baseline, then every candidate against the replays of
+/// its shard. Nothing is run here, so the same inputs always give the same
+/// verdict, and CI can fan the replays out over as many machines as it
+/// likes.
+pub fn assess(
+    base: &Baseline,
+    first: &BTreeMap<String, BTreeMap<String, Record>>,
+    replays: &BTreeMap<String, Vec<Pair>>,
+    map: &dyn SiteMap,
+) -> Result<Assessment, String> {
+    let mut all = BTreeMap::new();
+    let mut shard_of = HashMap::new();
+    for (shard, records) in first {
+        for (trial, r) in records {
+            if all.insert(trial.clone(), r.clone()).is_some() {
+                return Err(format!("{trial}: in more than one shard"));
+            }
+            shard_of.insert(trial.clone(), shard.clone());
+        }
+    }
+    let cmp = compare(base, &all, map);
+    let mut out = Assessment {
+        compared: cmp.compared,
+        missing: cmp.missing,
+        judged: Vec::new(),
+    };
+    for c in cmp.candidates {
+        let shard = shard_of[&c.trial].clone();
+        let pairs = replays.get(&shard).map_or(&[][..], Vec::as_slice);
+        let done = judge(base, map, &c, pairs)?;
+        out.judged.push((shard, done));
+    }
+    Ok(out)
+}
+
+/// Two builds to replay on this machine, for the canaries and for trying
+/// the gate by hand. (CI replays shards with `ci/replay-shard.sh` and
+/// judges the records with [`assess`].)
 pub struct Builds {
     pub base: Config,
     pub pr: Config,
@@ -510,10 +678,50 @@ impl Builds {
             pr_units,
         })
     }
+
+    /// Replay number `n`: a full run of each build, alternating which
+    /// goes first.
+    fn replay(&self, n: usize) -> Result<Pair, String> {
+        let tag = format!("replay-{n}");
+        let pr = || full_run(&self.pr, &self.pr_units, &tag);
+        let base = || full_run(&self.base, &self.base_units, &tag);
+        if n.is_multiple_of(2) {
+            let pr = pr()?;
+            Ok(Pair { pr, base: base()? })
+        } else {
+            let base = base()?;
+            Ok(Pair { pr: pr()?, base })
+        }
+    }
 }
 
-/// Re-runs each candidate on both builds until [`decide`] settles it or
-/// `budget` runs out. Runs on the two builds go in parallel.
+/// One full run of a build on this machine: every test file, in order,
+/// sharing one fresh prefix (under `<scratch>/<tag>`) that is thrown away
+/// afterwards.
+pub fn full_run(
+    config: &Config,
+    units: &HashMap<String, TestUnit>,
+    tag: &str,
+) -> Result<BTreeMap<String, Record>, String> {
+    let mut c = config.clone();
+    c.scratch = config.scratch.join(tag);
+    c.prefix = c.scratch.join("prefix");
+    run::ensure_prefix(&c)?;
+    let mut names: Vec<&String> = units.keys().collect();
+    names.sort();
+    let mut out = BTreeMap::new();
+    for name in names {
+        let (record, _) = run::run_unit_record(&c, &units[name])?;
+        out.insert(name.clone(), record);
+    }
+    let _ = fs::remove_dir_all(&c.scratch);
+    Ok(out)
+}
+
+/// Replays both builds until every candidate is settled or `budget` runs
+/// out, which leaves the rest undecided. Kept, with [`Builds`], in the
+/// shape the first gate's canaries call: pr.yml runs the base commit's
+/// canaries against a PR's gate, and they came before [`local`].
 pub fn confirm(
     base: &Baseline,
     builds: &Builds,
@@ -522,78 +730,77 @@ pub fn confirm(
     budget: Duration,
     log: &mut dyn FnMut(&str),
 ) -> Result<Vec<Confirmed>, String> {
-    run::ensure_prefix(&builds.base)?;
-    run::ensure_prefix(&builds.pr)?;
     let start = Instant::now();
-    let mut out = Vec::new();
-    for c in candidates {
-        let mut done = Confirmed {
-            candidate: c.clone(),
-            runs: 0,
-            pr_bad: 0,
-            base_bad: 0,
-            decision: None,
-        };
-        let pr_unit = builds.pr_units.get(&c.trial);
-        let base_unit = builds.base_units.get(&c.trial);
-        let Some(pr_unit) = pr_unit else {
-            return Err(format!("{}: not in the PR build", c.trial));
-        };
-        let Some(base_unit) = base_unit else {
-            // A trial main does not have: it must pass on its own.
-            done.runs = 0;
-            done.decision = Some(Decision::Reject);
-            log(&format!("{}: new test file and it does not pass", c.trial));
-            out.push(done);
-            continue;
-        };
-        let mut target = FIRST_ROUND;
-        loop {
-            while done.runs < target {
-                if start.elapsed() >= budget {
-                    break;
-                }
-                let (pr_rec, base_rec) = thread::scope(|s| {
-                    let pr = s.spawn(|| run::run_unit_record(&builds.pr, pr_unit).map(|r| r.0));
-                    let base =
-                        s.spawn(|| run::run_unit_record(&builds.base, base_unit).map(|r| r.0));
-                    (pr.join().unwrap(), base.join().unwrap())
-                });
-                let (pr_rec, base_rec) = (pr_rec?, base_rec?);
-                done.runs += 1;
-                let seen = base.trials.get(&c.trial);
-                let pr_signals = signals(&pr_rec, seen, &|s| map_site(map, &c.trial, s));
-                let base_signals = signals(&base_rec, seen, &|s| s.to_owned());
-                done.pr_bad += c.shown_by(&pr_signals) as u32;
-                done.base_bad += c.shown_by(&base_signals) as u32;
+    let mut pairs = Vec::new();
+    loop {
+        let judged = candidates
+            .iter()
+            .map(|c| judge(base, map, c, &pairs))
+            .collect::<Result<Vec<_>, _>>()?;
+        let needed = judged.iter().map(Confirmed::needed).max().unwrap_or(0);
+        let rejected = judged.iter().any(|c| c.decision == Some(Decision::Reject));
+        if needed == 0 || rejected || start.elapsed() >= budget {
+            for c in &judged {
+                log(&describe(c));
             }
-            if done.runs < target {
-                break; // out of time
-            }
-            match decide(done.runs, done.pr_bad, done.base_bad) {
-                Decision::More => target = SECOND_ROUND,
-                d => {
-                    done.decision = Some(d);
-                    break;
-                }
-            }
+            return Ok(judged);
         }
-        log(&format!(
-            "{}: PR {}/{} vs main {}/{} -> {}",
-            c.trial,
-            done.pr_bad,
-            done.runs,
-            done.base_bad,
-            done.runs,
-            match done.decision {
-                Some(Decision::Reject) => "regression",
-                Some(_) => "not attributable to the PR",
-                None => "out of time",
-            }
-        ));
-        out.push(done);
+        for _ in 0..needed {
+            pairs.push(builds.replay(pairs.len())?);
+        }
     }
-    Ok(out)
+}
+
+/// One line on a candidate, for logs.
+pub fn describe(c: &Confirmed) -> String {
+    format!(
+        "{}: PR {}/{} vs main {}/{} -> {}",
+        c.candidate.trial,
+        c.pr_bad,
+        c.runs,
+        c.base_bad,
+        c.runs,
+        match c.decision {
+            Some(Decision::Reject) => "regression",
+            Some(_) => "not attributable to the PR",
+            None => "not settled",
+        }
+    )
+}
+
+/// The whole gate on two trees on this machine, as CI runs it: a baseline
+/// of `main_runs` full runs of main's build, one full run of the PR's,
+/// then replays of both until the verdict is in. This is the canaries'
+/// only way in, so that they keep describing the gate whatever its insides
+/// become: two trees in, a verdict out.
+pub fn local(
+    template: &Config,
+    base_tree: &Path,
+    pr_tree: &Path,
+    scratch: &Path,
+    main_runs: u32,
+) -> Result<Assessment, String> {
+    let builds = Builds::new(template, base_tree, pr_tree, scratch, None)?;
+    let mut baseline = Baseline::default();
+    for i in 0..main_runs {
+        let run = full_run(&builds.base, &builds.base_units, &format!("main-{i}"))?;
+        baseline.add_run(run.values());
+    }
+    let first = full_run(&builds.pr, &builds.pr_units, "first")?;
+    let pr_units = discover::discover(pr_tree).map_err(|e| e.to_string())?;
+    let map = TreeSiteMap::new(base_tree, pr_tree, &pr_units);
+    let first = BTreeMap::from([(String::new(), first)]);
+    let mut replays = BTreeMap::from([(String::new(), Vec::new())]);
+    loop {
+        let a = assess(&baseline, &first, &replays, &map)?;
+        if a.verdict() != Verdict::More {
+            return Ok(a);
+        }
+        let pairs = replays.get_mut("").unwrap();
+        for _ in 0..a.needed().values().copied().max().unwrap_or(0) {
+            pairs.push(builds.replay(pairs.len())?);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -740,19 +947,85 @@ mod tests {
 
     #[test]
     fn decisions() {
+        assert_eq!(decide(0, 0, 0), Decision::More);
         assert_eq!(decide(5, 5, 0), Decision::Reject);
         assert_eq!(decide(5, 0, 0), Decision::Clear);
         assert_eq!(decide(5, 0, 3), Decision::Clear);
         assert_eq!(decide(5, 4, 0), Decision::More);
         assert_eq!(decide(5, 5, 1), Decision::More);
+        // A first look cut short settles nothing.
+        assert_eq!(decide(3, 0, 0), Decision::More);
+        assert_eq!(decide(3, 3, 0), Decision::More);
         // A deterministic break on an already flaky trial still rejects.
         assert_eq!(decide(20, 20, 4), Decision::Reject);
         // Same rate on both builds clears.
         assert_eq!(decide(20, 5, 4), Decision::Clear);
         assert_eq!(decide(20, 12, 3), Decision::Reject);
-        // Never seen on main, reproduced twice on the PR: a new flake.
-        assert_eq!(decide(20, 2, 0), Decision::Reject);
-        assert_eq!(decide(20, 1, 0), Decision::Clear);
+        // Never on main in 20 replays and often on the PR: a new flake.
+        assert_eq!(decide(20, 7, 0), Decision::Reject);
+        // Twice in 20 against never is what identical builds do; see
+        // `no_flake_rate_blocks_identical_builds`.
+        assert_eq!(decide(20, 2, 0), Decision::Clear);
+    }
+
+    fn binomial(n: u32, k: u32, p: f64) -> f64 {
+        let ln_choose = ln_fact(n) - ln_fact(k) - ln_fact(n - k);
+        (ln_choose + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()).exp()
+    }
+
+    /// The chance the gate ends in Reject for a candidate whose signal
+    /// shows in a PR replay with probability `p` and in a main replay with
+    /// probability `q`, following the rounds as CI runs them. Exact.
+    fn reject_probability(p: f64, q: f64) -> f64 {
+        let (n1, n2) = (FIRST_ROUND, SECOND_ROUND - FIRST_ROUND);
+        let mut total = 0.0;
+        for a in 0..=n1 {
+            for b in 0..=n1 {
+                let first = binomial(n1, a, p) * binomial(n1, b, q);
+                match decide(n1, a, b) {
+                    Decision::Reject => total += first,
+                    Decision::Clear => {}
+                    Decision::More => {
+                        for a2 in 0..=n2 {
+                            for b2 in 0..=n2 {
+                                if decide(SECOND_ROUND, a + a2, b + b2) == Decision::Reject {
+                                    total += first * binomial(n2, a2, p) * binomial(n2, b2, q);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// The class behind the first real run of the gate: a test that fails
+    /// now and then on main, at whatever rate, must not get a PR blocked
+    /// when the PR's build fails it at the same rate.
+    #[test]
+    fn no_flake_rate_blocks_identical_builds() {
+        let rates = [0.001, 0.005]
+            .into_iter()
+            .chain((1..50).map(|i| i as f64 / 50.0));
+        let worst = rates.map(|p| reject_probability(p, p)).fold(0.0, f64::max);
+        assert!(worst < P_REJECT, "blocked with probability {worst}");
+    }
+
+    /// And the other side: what the PR build breaks must still block.
+    #[test]
+    fn regressions_are_rejected() {
+        // Deterministic: always when main never does it, and nearly always
+        // even when main's own runs do it up to half the time.
+        let certain = 1.0 - 1e-12;
+        assert!(reject_probability(certain, 1e-12) > 0.999);
+        for q in [0.1, 0.3, 0.5] {
+            let r = reject_probability(certain, q);
+            assert!(r > 0.9, "main rate {q}: rejected with probability {r}");
+        }
+        // A new failure in half the PR's runs, never on main.
+        let r = reject_probability(0.5, 1e-12);
+        assert!(r > 0.9, "new 50% flake: rejected with probability {r}");
     }
 
     #[test]

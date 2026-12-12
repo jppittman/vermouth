@@ -1,6 +1,6 @@
-# Sourced by everything that runs Wine tests in CI (ci/run-shard.sh, the
-# gate's confirm step), so a test file sees the same environment in a full
-# run and in a re-run.
+# Sourced by ci/run-shard.sh, the one script that runs Wine tests in CI:
+# the suite's runs and the gate's replays (ci/replay-shard.sh) both go
+# through it, so a test file sees the same environment in each.
 #
 # VERMOUTH_CHECK=1: every Rust module that has a check mode runs the C code
 # as well and reports any difference as `err:vermouth:... <module>
