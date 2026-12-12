@@ -973,23 +973,35 @@ mod tests {
         (ln_choose + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()).exp()
     }
 
+    /// `decide` for every pair of counts out of `n`, indexed `[pr][main]`.
+    fn decisions_at(n: u32) -> Vec<Vec<Decision>> {
+        (0..=n)
+            .map(|a| (0..=n).map(|b| decide(n, a, b)).collect())
+            .collect()
+    }
+
     /// The chance the gate ends in Reject for a candidate whose signal
     /// shows in a PR replay with probability `p` and in a main replay with
-    /// probability `q`, following the rounds as CI runs them. Exact.
-    fn reject_probability(p: f64, q: f64) -> f64 {
-        let (n1, n2) = (FIRST_ROUND, SECOND_ROUND - FIRST_ROUND);
+    /// probability `q`, when the first look comes after `n1` replays and
+    /// the last after [`SECOND_ROUND`]. Exact.
+    fn reject_probability(n1: u32, p: f64, q: f64) -> f64 {
+        let n2 = SECOND_ROUND - n1;
+        let (first, last) = (decisions_at(n1), decisions_at(SECOND_ROUND));
+        let pmf =
+            |n: u32, rate: f64| -> Vec<f64> { (0..=n).map(|k| binomial(n, k, rate)).collect() };
+        let (pa1, pb1, pa2, pb2) = (pmf(n1, p), pmf(n1, q), pmf(n2, p), pmf(n2, q));
         let mut total = 0.0;
-        for a in 0..=n1 {
-            for b in 0..=n1 {
-                let first = binomial(n1, a, p) * binomial(n1, b, q);
-                match decide(n1, a, b) {
-                    Decision::Reject => total += first,
+        for a in 0..=n1 as usize {
+            for b in 0..=n1 as usize {
+                let seen = pa1[a] * pb1[b];
+                match first[a][b] {
+                    Decision::Reject => total += seen,
                     Decision::Clear => {}
                     Decision::More => {
-                        for a2 in 0..=n2 {
-                            for b2 in 0..=n2 {
-                                if decide(SECOND_ROUND, a + a2, b + b2) == Decision::Reject {
-                                    total += first * binomial(n2, a2, p) * binomial(n2, b2, q);
+                        for a2 in 0..=n2 as usize {
+                            for b2 in 0..=n2 as usize {
+                                if last[a + a2][b + b2] == Decision::Reject {
+                                    total += seen * pa2[a2] * pb2[b2];
                                 }
                             }
                         }
@@ -1002,30 +1014,40 @@ mod tests {
 
     /// The class behind the first real run of the gate: a test that fails
     /// now and then on main, at whatever rate, must not get a PR blocked
-    /// when the PR's build fails it at the same rate.
+    /// when the PR's build fails it at the same rate. Whatever the size of
+    /// the first round (CI rounds it up to fill its machines).
     #[test]
     fn no_flake_rate_blocks_identical_builds() {
         let rates = [0.001, 0.005]
             .into_iter()
             .chain((1..50).map(|i| i as f64 / 50.0));
-        let worst = rates.map(|p| reject_probability(p, p)).fold(0.0, f64::max);
-        assert!(worst < P_REJECT, "blocked with probability {worst}");
+        for p in rates {
+            for n1 in FIRST_ROUND..SECOND_ROUND {
+                let r = reject_probability(n1, p, p);
+                assert!(
+                    r < P_REJECT,
+                    "rate {p}, first look at {n1}: blocked with probability {r}"
+                );
+            }
+        }
     }
 
     /// And the other side: what the PR build breaks must still block.
     #[test]
     fn regressions_are_rejected() {
-        // Deterministic: always when main never does it, and nearly always
-        // even when main's own runs do it up to half the time.
         let certain = 1.0 - 1e-12;
-        assert!(reject_probability(certain, 1e-12) > 0.999);
-        for q in [0.1, 0.3, 0.5] {
-            let r = reject_probability(certain, q);
-            assert!(r > 0.9, "main rate {q}: rejected with probability {r}");
+        for n1 in FIRST_ROUND..SECOND_ROUND {
+            // Deterministic: always when main never does it, and nearly
+            // always even when main's own runs do it up to half the time.
+            assert!(reject_probability(n1, certain, 1e-12) > 0.999);
+            for q in [0.1, 0.3, 0.5] {
+                let r = reject_probability(n1, certain, q);
+                assert!(r > 0.9, "main rate {q}: rejected with probability {r}");
+            }
+            // A new failure in half the PR's runs, never on main.
+            let r = reject_probability(n1, 0.5, 1e-12);
+            assert!(r > 0.9, "new 50% flake: rejected with probability {r}");
         }
-        // A new failure in half the PR's runs, never on main.
-        let r = reject_probability(0.5, 1e-12);
-        assert!(r > 0.9, "new 50% flake: rejected with probability {r}");
     }
 
     #[test]

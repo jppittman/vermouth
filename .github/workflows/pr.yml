@@ -13,9 +13,10 @@
 #    Anything outside it is a candidate.
 # 2. Candidates are settled by replays (replay.yml): the candidate's whole
 #    shard run again, the way the suite runs it, on the PR's build and on
-#    main's, in turn on one machine. Five replays first; a candidate the PR
-#    build never shows again is dropped, one it shows every time and main
-#    never does is a regression, and the rest get fifteen more.
+#    main's, in turn on one machine. A first round of at least five
+#    replays: a candidate the PR build never shows again is dropped, one
+#    it shows every time and main never does is a regression, and the rest
+#    get a second round, up to twenty in all.
 # 3. The final verdict is recomputed from all the records. Only what the
 #    PR build shows more often than main's blocks; a candidate without
 #    enough replays to tell blocks too.
