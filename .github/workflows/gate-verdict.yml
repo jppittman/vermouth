@@ -3,11 +3,12 @@
 # commit (main.yml), and whatever replays have been made (replay.yml). See
 # ci/gate-check.sh.
 #
-# Not `final`: says whether candidates remain that need replays, of which
-# shards, and how many. `final`: anything still unsettled blocks, as does a
-# verdict that could not be computed. It runs nothing and is recomputed
-# from the records each time, so the final verdict does not depend on the
-# earlier ones having been right.
+# Not `final`: says whether candidates remain that need replays, and the
+# jobs that make them (which shard, how many replays each). `final`:
+# anything still unsettled blocks, as does a verdict that could not be
+# computed. It runs nothing and is recomputed from the records each time,
+# so the final verdict does not depend on the earlier ones having been
+# right.
 name: gate-verdict
 
 on:
@@ -26,10 +27,9 @@ on:
     outputs:
       more:
         value: ${{ jobs.verdict.outputs.more }}
-      shards:
-        value: ${{ jobs.verdict.outputs.shards }}
-      pairs:
-        value: ${{ jobs.verdict.outputs.pairs }}
+      jobs:
+        description: The replay jobs to run, as replay.yml's matrix (shard, job, pairs).
+        value: ${{ jobs.verdict.outputs.jobs }}
       base-run:
         value: ${{ jobs.verdict.outputs.base-run }}
 
@@ -43,8 +43,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       more: ${{ steps.check.outputs.more }}
-      shards: ${{ steps.check.outputs.shards }}
-      pairs: ${{ steps.check.outputs.pairs }}
+      jobs: ${{ steps.check.outputs.jobs }}
       base-run: ${{ steps.base.outputs.run }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -140,6 +139,5 @@ jobs:
           cat plan.json; echo
           {
             echo "more=$(jq -r '.verdict == "more"' plan.json)"
-            echo "shards=$(jq -c '.shards' plan.json)"
-            echo "pairs=$(jq -r '.pairs' plan.json)"
+            echo "jobs=$(jq -c '.jobs' plan.json)"
           } >> "$GITHUB_OUTPUT"

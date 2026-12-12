@@ -133,8 +133,7 @@ jobs:
     with:
       ci-ref: ${{ needs.classify.outputs.ci-ref }}
       base-run: ${{ needs.plan.outputs.base-run }}
-      shards: ${{ needs.plan.outputs.shards }}
-      pairs: ${{ needs.plan.outputs.pairs }}
+      jobs: ${{ needs.plan.outputs.jobs }}
       round: "1"
 
   plan2:
@@ -151,8 +150,7 @@ jobs:
     with:
       ci-ref: ${{ needs.classify.outputs.ci-ref }}
       base-run: ${{ needs.plan.outputs.base-run }}
-      shards: ${{ needs.plan2.outputs.shards }}
-      pairs: ${{ needs.plan2.outputs.pairs }}
+      jobs: ${{ needs.plan2.outputs.jobs }}
       round: "2"
 
   # Runs whichever replay rounds were or were not needed, and decides from

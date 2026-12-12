@@ -22,7 +22,8 @@
 //!
 //! With `--plan`, candidates the replays so far do not settle are not a
 //! failure yet: the file says which shards to replay and how many times
-//! more, and the exit code is 0. Without it they block, so a gate that
+//! more, shared out over CI jobs ([`gate::replay_jobs`]), and the exit
+//! code is 0. Without it they block, so a gate that
 //! could not get its replays fails closed.
 
 use std::collections::BTreeMap;
@@ -156,6 +157,11 @@ fn check(args: &[String]) -> Result<bool, String> {
     let a = gate::assess(&base, &first, &replays, &map)?;
     let verdict = a.verdict();
     let needed = a.needed();
+    // How long each shard takes to run once, from the first run.
+    let cost: BTreeMap<String, u64> = first
+        .iter()
+        .map(|(shard, records)| (shard.clone(), records.values().map(|r| r.duration_ms).sum()))
+        .collect();
 
     let mut report = String::new();
     let _ = writeln!(report, "## Wine conformance gate\n");
@@ -244,6 +250,8 @@ fn check(args: &[String]) -> Result<bool, String> {
             },
             "shards": if more { needed.keys().cloned().collect() } else { Vec::new() },
             "pairs": if more { needed.values().copied().max().unwrap_or(0) } else { 0 },
+            // The CI jobs that make those replays (replay.yml's matrix).
+            "jobs": if more { gate::replay_jobs(&needed, &cost, gate::REPLAY_MACHINES) } else { Vec::new() },
         });
         fs::write(path, json.to_string()).map_err(|e| format!("{path}: {e}"))?;
         return Ok(verdict != Verdict::Block);

@@ -73,6 +73,32 @@ pub fn run_unit_record(
     Ok((record, verdict))
 }
 
+/// One test file at a time: held by a trial from before the prefix is
+/// looked at until its last process is gone.
+///
+/// Wine's tests are written to run one after another on a machine that is
+/// otherwise idle, which is how `winetest.exe` and Wine's own CI run them.
+/// Files of one module use the same registry keys, window classes and
+/// file names; files of different modules share the clipboard, the focus,
+/// the foreground window, local ports, the audio device and the CPU. Two
+/// at once fail in ways neither does alone, and which ones depends on what
+/// happened to be scheduled together. So everything that shares this
+/// scratch directory (the prefix, and so the wineserver) takes this lock,
+/// in every process: a runner started with any number of threads, or
+/// twice, still runs one test file at a time.
+///
+/// The lock is released when the returned file is dropped, or when the
+/// process holding it dies.
+pub fn run_alone(config: &Config) -> Result<File, String> {
+    fs::create_dir_all(&config.scratch)
+        .map_err(|e| format!("{}: {e}", config.scratch.display()))?;
+    let path = config.scratch.join("run.lock");
+    let lock = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(lock)
+}
+
 /// Creates the prefix once, for every trial and every process sharing this
 /// scratch directory. Holding a file lock makes concurrent nextest
 /// processes wait for the first one instead of racing it.

@@ -549,11 +549,11 @@ fn ln_fact(n: u32) -> f64 {
 }
 
 /// One replay: a whole shard run once on each build, the way the suite
-/// runs it (same test files side by side, one fresh prefix shared by all
-/// of them), one build after the other on the same machine.
+/// runs it (same test files one after another, one fresh prefix shared by
+/// all of them), one build after the other on the same machine.
 ///
 /// A candidate is never re-run on its own. What a test file does depends
-/// on what runs next to it and before it in the same prefix, so a re-run
+/// on what ran before it in the same prefix, so a re-run
 /// in isolation answers a different question: it cannot reproduce a
 /// failure that needs the neighbours (and so would clear a real
 /// regression), and it fails in ways the suite never does.
@@ -691,6 +691,65 @@ impl Assessment {
         }
         out
     }
+}
+
+/// Replay jobs CI runs at a time: what fits beside a PR's other jobs in
+/// the 20 an account may run at once.
+pub const REPLAY_MACHINES: usize = 16;
+
+/// One CI job of a replay round: `pairs` replays of `shard` on each build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayJob {
+    pub shard: String,
+    /// Numbered from 1 within the shard.
+    pub job: u32,
+    pub pairs: u32,
+}
+
+/// Shares `machines` jobs out over the shards that need replays (`needed`,
+/// from [`Assessment::needed`]), so that the round is as short as they can
+/// make it. A machine runs one test file at a time, so a job takes its
+/// shard's running time (`cost`: any unit, here the first run's) times the
+/// replays it is given, and the round takes as long as its longest job.
+/// Every shard gets a job; each further machine goes to the shard whose
+/// jobs are longest, and no shard gets more jobs than it needs replays.
+/// With more shards than machines, the jobs queue.
+pub fn replay_jobs(
+    needed: &BTreeMap<String, u32>,
+    cost: &BTreeMap<String, u64>,
+    machines: usize,
+) -> Vec<ReplayJob> {
+    let mut jobs: BTreeMap<&String, u32> = needed
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(shard, _)| (shard, 1))
+        .collect();
+    let longest = |shard: &String, jobs: u32| {
+        cost.get(shard).copied().unwrap_or(0).max(1) * u64::from(needed[shard].div_ceil(jobs))
+    };
+    while (jobs.values().sum::<u32>() as usize) < machines {
+        let Some(shard) = jobs
+            .iter()
+            .filter(|(shard, n)| **n < needed[**shard])
+            .max_by_key(|(shard, n)| (longest(shard, **n), std::cmp::Reverse(**shard)))
+            .map(|(shard, _)| *shard)
+        else {
+            break;
+        };
+        *jobs.get_mut(shard).unwrap() += 1;
+    }
+    let mut out = Vec::new();
+    for (shard, n) in jobs {
+        let (each, extra) = (needed[shard] / n, needed[shard] % n);
+        for job in 1..=n {
+            out.push(ReplayJob {
+                shard: shard.clone(),
+                job,
+                pairs: each + u32::from(job <= extra),
+            });
+        }
+    }
+    out
 }
 
 /// Judges a PR from records alone: its first full run (`first`, by shard)
@@ -945,6 +1004,79 @@ mod tests {
     fn sigs(b: &Baseline, r: Record) -> BTreeSet<Signal> {
         let c = compare(b, &pr(vec![r]), &SameSources);
         c.candidates.into_iter().flat_map(|c| c.signals).collect()
+    }
+
+    fn jobs_for(needed: &[(&str, u32)], cost: &[(&str, u64)], machines: usize) -> Vec<ReplayJob> {
+        let needed = needed.iter().map(|(s, n)| (s.to_string(), *n)).collect();
+        let cost = cost.iter().map(|(s, n)| (s.to_string(), *n)).collect();
+        replay_jobs(&needed, &cost, machines)
+    }
+
+    /// (jobs, replays in all, replays in its longest job) of `shard`.
+    fn share(jobs: &[ReplayJob], shard: &str) -> (usize, u32, u32) {
+        let pairs: Vec<u32> = jobs
+            .iter()
+            .filter(|j| j.shard == shard)
+            .map(|j| j.pairs)
+            .collect();
+        (
+            pairs.len(),
+            pairs.iter().sum(),
+            pairs.iter().copied().max().unwrap_or(0),
+        )
+    }
+
+    #[test]
+    fn replay_jobs_give_every_shard_exactly_the_replays_it_needs() {
+        let cost = [("1", 300), ("2", 100), ("3", 450), ("4", 0)];
+        for machines in [0, 1, 3, 4, 7, 16, 100] {
+            for needed in [
+                vec![("1", 5), ("2", 5), ("3", 5), ("4", 5)],
+                vec![("1", 15), ("3", 2)],
+                vec![("2", 14), ("3", 15), ("4", 1), ("5", 3)],
+                vec![("3", 20)],
+            ] {
+                let jobs = jobs_for(&needed, &cost, machines);
+                for (shard, n) in &needed {
+                    let (count, pairs, _) = share(&jobs, shard);
+                    assert_eq!(pairs, *n, "{shard} of {needed:?} on {machines}");
+                    assert!(count >= 1 && count as u32 <= *n);
+                }
+                assert_eq!(
+                    jobs.iter().map(|j| j.pairs).sum::<u32>(),
+                    needed.iter().map(|n| n.1).sum::<u32>()
+                );
+                assert!(jobs.iter().all(|j| j.pairs > 0));
+                assert!(jobs.len() <= machines.max(needed.len()));
+                let mut ids: Vec<_> = jobs.iter().map(|j| (&j.shard, j.job)).collect();
+                ids.dedup();
+                assert_eq!(ids.len(), jobs.len(), "job numbers are unique in a shard");
+            }
+        }
+        assert!(jobs_for(&[], &cost, 16).is_empty());
+        assert!(jobs_for(&[("1", 0)], &cost, 16).is_empty());
+    }
+
+    #[test]
+    fn replay_jobs_use_every_machine_and_put_them_where_the_time_is() {
+        // One shard: a machine per replay, and no more than that.
+        let jobs = jobs_for(&[("1", 5)], &[("1", 300)], 16);
+        assert_eq!(share(&jobs, "1"), (5, 5, 1));
+        // A shard three times as long gets about three times the machines,
+        // so that neither's jobs hold the round up.
+        let jobs = jobs_for(&[("1", 15), ("2", 15)], &[("1", 300), ("2", 100)], 16);
+        assert_eq!(jobs.len(), 16);
+        let (long, short) = (share(&jobs, "1"), share(&jobs, "2"));
+        assert!(long.0 >= 10, "{jobs:?}");
+        let (long, short) = (300 * long.2, 100 * short.2);
+        assert!(long.max(short) <= 600, "{jobs:?}");
+        // Against an even split's 300 * 2 and 100 * 2: no worse; and far
+        // better than one job per shard.
+        assert!(long.max(short) < 300 * 15);
+        // More shards than machines: one job each, and they queue.
+        let needed: Vec<(String, u32)> = (0..20).map(|i| (i.to_string(), 5)).collect();
+        let needed: Vec<(&str, u32)> = needed.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+        assert_eq!(jobs_for(&needed, &[], 16).len(), 20);
     }
 
     #[test]
