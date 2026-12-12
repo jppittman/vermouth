@@ -16,6 +16,19 @@
 //! main's does, replay for replay ([`decide`]). The verdict is a pure
 //! function of records ([`assess`]). Nothing in here knows any test by
 //! name: every rule applies to every trial alike.
+//!
+//! A run that crashed or timed out stopped somewhere, and says nothing
+//! about the checks after that point. So main's runs bound what a PR run
+//! may do only as far as they got ([`Signal::is_reach`]):
+//!
+//! - A *failing* check is evidence against the build that printed it,
+//!   wherever it is. A PR run that fails a check no main run showed is
+//!   blamed for it even if no main run got that far: nothing shows that
+//!   main fails it too, and once merged it would be main's baseline.
+//! - A todo check or a skip is not a failure. It only says the run got to
+//!   that line, so it counts against a PR only when compared with main
+//!   runs that finished. Where none did, the file is reported as newly
+//!   finished and its todo and skips become main's baseline at the merge.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -76,6 +89,11 @@ impl Seen {
     pub fn worst(&self) -> State {
         self.states.keys().max().copied().unwrap_or(State::Pass)
     }
+
+    /// Whether any run got to the end of the test file.
+    pub fn any_finished(&self) -> bool {
+        self.states.keys().any(|s| finished(*s))
+    }
 }
 
 fn finished(s: State) -> bool {
@@ -135,6 +153,20 @@ pub enum Signal {
     MoreTodo,
 }
 
+impl Signal {
+    /// A signal that says how far a run got, not that a check failed: a
+    /// todo check or a skip that main's runs did not show. A run that
+    /// stopped early (crash, timeout) shows fewer of these whatever its
+    /// build would do with the rest of the file, so only a run that
+    /// finished can show that main does not have them.
+    ///
+    /// Failures are not like this on purpose. A failing check main never
+    /// showed is held against the PR even when main never got that far.
+    pub fn is_reach(&self) -> bool {
+        matches!(self, Signal::NewSkip(_) | Signal::MoreTodo)
+    }
+}
+
 impl std::fmt::Display for Signal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -162,25 +194,43 @@ pub fn signals(r: &Record, seen: Option<&Seen>, map: &dyn Fn(&str) -> String) ->
     if r.state > seen.worst() || (!finished(r.state) && r.state > seen.best()) {
         out.insert(Signal::State(r.state));
     }
+    // This run finished and no main run did: it got further than anything
+    // it is being compared with.
+    let further = finished(r.state) && !seen.any_finished();
+    // Failures main's runs account for line by line: the failure count
+    // itself comes from the summary line, which a run that did not finish
+    // never printed.
+    let mut shown_on_main = 0;
     for (site, &hits) in &r.fail_sites {
         let site = map(site);
         match seen.fail_sites.get(&site) {
             None => out.insert(Signal::NewSite(site)),
             Some(s) if hits > s.max_hits => out.insert(Signal::MoreHits(site)),
-            Some(_) => false,
+            Some(_) => {
+                shown_on_main += hits;
+                false
+            }
         };
     }
-    for site in &r.skip_sites {
-        let site = map(site);
-        if !seen.skip_sites.contains(&site) {
-            out.insert(Signal::NewSkip(site));
-        }
-    }
-    if r.failures > seen.max_failures {
+    let max_failures = if further {
+        seen.max_failures.max(shown_on_main)
+    } else {
+        seen.max_failures
+    };
+    if r.failures > max_failures {
         out.insert(Signal::MoreFailures);
     }
-    if r.todo > seen.max_todo {
-        out.insert(Signal::MoreTodo);
+    // See `Signal::is_reach`.
+    if !further {
+        for site in &r.skip_sites {
+            let site = map(site);
+            if !seen.skip_sites.contains(&site) {
+                out.insert(Signal::NewSkip(site));
+            }
+        }
+        if r.todo > seen.max_todo {
+            out.insert(Signal::MoreTodo);
+        }
     }
     if finished(r.state) && seen.min_executed.is_some_and(|m| r.executed < m) {
         out.insert(Signal::FewerExecuted);
@@ -321,7 +371,10 @@ impl SiteMap for TreeSiteMap {
     }
 }
 
-/// A trial whose PR run raised signals.
+/// A trial whose PR run raised signals. Either all of them are reach
+/// signals ([`Signal::is_reach`]) or none is: the two kinds are settled
+/// against different main runs, so a trial that raised both is two
+/// candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub trial: String,
@@ -329,6 +382,12 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Whether only a main run that finished can show that main does not
+    /// do this.
+    pub fn is_reach(&self) -> bool {
+        self.signals.iter().all(Signal::is_reach)
+    }
+
     /// Whether a run shows one of this candidate's signals. A state signal
     /// is matched by any state at least as bad.
     fn shown_by(&self, run: &BTreeSet<Signal>) -> bool {
@@ -378,11 +437,15 @@ pub fn compare(base: &Baseline, pr: &BTreeMap<String, Record>, map: &dyn SiteMap
     for (trial, r) in pr {
         out.compared += 1;
         let signals = signals(r, base.trials.get(trial), &|s| map_site(map, trial, s));
-        if !signals.is_empty() {
-            out.candidates.push(Candidate {
-                trial: trial.clone(),
-                signals,
-            });
+        let (reach, failing): (BTreeSet<_>, BTreeSet<_>) =
+            signals.into_iter().partition(Signal::is_reach);
+        for signals in [failing, reach] {
+            if !signals.is_empty() {
+                out.candidates.push(Candidate {
+                    trial: trial.clone(),
+                    signals,
+                });
+            }
         }
     }
     out
@@ -450,7 +513,16 @@ pub enum Decision {
 /// builds one time in ten. The tests hold this rule to a false-block rate
 /// under 1% at every flake rate.
 pub fn decide(n: u32, pr_bad: u32, base_bad: u32) -> Decision {
-    if fisher_greater(pr_bad, n, base_bad, n) < P_REJECT {
+    decide_observed(n, pr_bad, n, base_bad)
+}
+
+/// [`decide`] when only `base_n` of main's `n` replays could have shown
+/// the problem (the others stopped before they could: see
+/// [`Signal::is_reach`]). The same rule, with main's rate taken over the
+/// replays that count. With none, nothing says main does it less often
+/// than the PR, so the PR is not blamed.
+pub fn decide_observed(n: u32, pr_bad: u32, base_n: u32, base_bad: u32) -> Decision {
+    if fisher_greater(pr_bad, n, base_bad, base_n) < P_REJECT {
         Decision::Reject
     } else if n >= SECOND_ROUND || (n >= FIRST_ROUND && pr_bad == 0) {
         Decision::Clear
@@ -498,6 +570,9 @@ pub struct Confirmed {
     pub runs: u32,
     pub pr_bad: u32,
     pub base_bad: u32,
+    /// Main's replays that could have shown the candidate: all of them,
+    /// except that for a reach candidate only those that finished.
+    pub base_runs: u32,
     /// `None`: not settled by the replays so far.
     pub decision: Option<Decision>,
 }
@@ -526,6 +601,7 @@ pub fn judge(
         runs: 0,
         pr_bad: 0,
         base_bad: 0,
+        base_runs: 0,
         decision: None,
     };
     let trial = &candidate.trial;
@@ -545,9 +621,15 @@ pub fn judge(
         let pr_signals = signals(&pr, Some(seen), &|s| map_site(map, trial, s));
         let base_signals = signals(&main, Some(seen), &|s| s.to_owned());
         done.pr_bad += candidate.shown_by(&pr_signals) as u32;
-        done.base_bad += candidate.shown_by(&base_signals) as u32;
+        let base_shows = candidate.shown_by(&base_signals);
+        // A main replay that stopped early has not shown that main lacks
+        // a todo or a skip. It has shown nothing about them.
+        if base_shows || finished(main.state) || !candidate.is_reach() {
+            done.base_runs += 1;
+            done.base_bad += base_shows as u32;
+        }
     }
-    done.decision = match decide(done.runs, done.pr_bad, done.base_bad) {
+    done.decision = match decide_observed(done.runs, done.pr_bad, done.base_runs, done.base_bad) {
         Decision::More => None,
         d => Some(d),
     };
@@ -570,6 +652,19 @@ pub struct Assessment {
     pub missing: Vec<String>,
     /// Every candidate with the shard it ran in.
     pub judged: Vec<(String, Confirmed)>,
+    /// Test files that finished in the PR's run where no main run did.
+    /// Their failures are judged like any other; their todo checks and
+    /// skips have nothing to be compared with and are reported instead.
+    pub newly_finished: Vec<NewlyFinished>,
+}
+
+/// What a PR run did in a test file no main run got to the end of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewlyFinished {
+    pub trial: String,
+    pub executed: u32,
+    pub todo: u32,
+    pub skips: usize,
 }
 
 impl Assessment {
@@ -620,10 +715,24 @@ pub fn assess(
         }
     }
     let cmp = compare(base, &all, map);
+    let newly_finished = all
+        .iter()
+        .filter(|(trial, r)| {
+            let seen = base.trials.get(*trial);
+            finished(r.state) && seen.is_some_and(|s| !s.any_finished())
+        })
+        .map(|(trial, r)| NewlyFinished {
+            trial: trial.clone(),
+            executed: r.executed,
+            todo: r.todo,
+            skips: r.skip_sites.len(),
+        })
+        .collect();
     let mut out = Assessment {
         compared: cmp.compared,
         missing: cmp.missing,
         judged: Vec::new(),
+        newly_finished,
     };
     for c in cmp.candidates {
         let shard = shard_of[&c.trial].clone();
@@ -759,7 +868,7 @@ pub fn describe(c: &Confirmed) -> String {
         c.pr_bad,
         c.runs,
         c.base_bad,
-        c.runs,
+        c.base_runs,
         match c.decision {
             Some(Decision::Reject) => "regression",
             Some(_) => "not attributable to the PR",
@@ -1048,6 +1157,241 @@ mod tests {
             let r = reject_probability(n1, 0.5, 1e-12);
             assert!(r > 0.9, "new 50% flake: rejected with probability {r}");
         }
+    }
+
+    fn finished_rec(trial: &str, todo: u32, skips: &[&str]) -> Record {
+        let mut r = rec(trial, State::Pass, &[]);
+        r.todo = todo;
+        r.skip_sites = skips.iter().map(|s| s.to_string()).collect();
+        r
+    }
+
+    /// The class behind PR #14's false block: no main run got to the end
+    /// of the file, so the todo checks and skips of a PR run that did
+    /// have nothing to be compared with.
+    #[test]
+    fn todo_and_skips_are_not_compared_with_runs_that_did_not_finish() {
+        for state in [State::Crash, State::Timeout] {
+            let mut stopped = rec("a", state, &[]);
+            stopped.executed = 0;
+            let b = baseline(&[&[stopped.clone()], &[stopped.clone()]]);
+            assert!(sigs(&b, finished_rec("a", 44, &["a.c:9"])).is_empty());
+            // One main run that finished is something to compare with.
+            let b = baseline(&[&[stopped.clone()], &[finished_rec("a", 40, &[])]]);
+            assert_eq!(
+                sigs(&b, finished_rec("a", 44, &["a.c:9"])),
+                BTreeSet::from([Signal::MoreTodo, Signal::NewSkip("a.c:9".into())])
+            );
+            // A PR run that did not finish either got no further than main.
+            let b = baseline(&[&[stopped.clone()]]);
+            let mut r = stopped.clone();
+            r.skip_sites.insert("a.c:9".into());
+            assert_eq!(
+                sigs(&b, r),
+                BTreeSet::from([Signal::NewSkip("a.c:9".into())])
+            );
+        }
+    }
+
+    /// The hole that rule must not open: a failing check is held against
+    /// the PR even where no main run got far enough to pass or fail it.
+    #[test]
+    fn failures_where_main_never_got_are_still_signals() {
+        let stopped = rec("a", State::Timeout, &[]);
+        let b = baseline(&[
+            std::slice::from_ref(&stopped),
+            std::slice::from_ref(&stopped),
+        ]);
+        assert_eq!(
+            sigs(&b, rec("a", State::Fail, &[("a.c:5", 1)])),
+            BTreeSet::from([Signal::NewSite("a.c:5".into()), Signal::MoreFailures])
+        );
+        // A failure count no printed line accounts for.
+        let mut r = rec("a", State::Fail, &[]);
+        r.failures = 1;
+        assert_eq!(sigs(&b, r), BTreeSet::from([Signal::MoreFailures]));
+        // A run that did not finish has no summary line, so no failure
+        // count: the failures it printed before stopping are what it had.
+        let mut died = rec("a", State::Crash, &[("a.c:3", 2)]);
+        died.failures = 0;
+        let b = baseline(&[&[died]]);
+        assert!(sigs(&b, rec("a", State::Fail, &[("a.c:3", 2)])).is_empty());
+        assert_eq!(
+            sigs(&b, rec("a", State::Fail, &[("a.c:3", 3)])),
+            BTreeSet::from([Signal::MoreHits("a.c:3".into()), Signal::MoreFailures])
+        );
+        assert_eq!(
+            sigs(&b, rec("a", State::Fail, &[("a.c:3", 2), ("a.c:5", 1)])),
+            BTreeSet::from([Signal::NewSite("a.c:5".into()), Signal::MoreFailures])
+        );
+    }
+
+    #[test]
+    fn a_trial_with_both_kinds_of_signal_is_two_candidates() {
+        let b = baseline(&[&[rec("a", State::Pass, &[])]]);
+        let mut r = rec("a", State::Fail, &[("a.c:1", 1)]);
+        r.todo = 3;
+        let c = compare(&b, &pr(vec![r]), &SameSources);
+        assert_eq!(c.candidates.len(), 2);
+        assert!(!c.candidates[0].is_reach() && c.candidates[1].is_reach());
+        assert_eq!(c.candidates[1].signals, BTreeSet::from([Signal::MoreTodo]));
+    }
+
+    fn pairs(n: usize, pr: &Record, main: impl Fn(usize) -> Record) -> Vec<Pair> {
+        (0..n)
+            .map(|i| Pair {
+                pr: BTreeMap::from([(pr.trial.clone(), pr.clone())]),
+                base: BTreeMap::from([(pr.trial.clone(), main(i))]),
+            })
+            .collect()
+    }
+
+    /// The same class one layer down: main's replays that stop early say
+    /// nothing about todo and skips, and everything about failures.
+    #[test]
+    fn replays_of_main_that_stop_early_do_not_count_against_reach() {
+        let stopped = rec("a", State::Timeout, &[]);
+        let b = baseline(&[
+            &[finished_rec("a", 40, &[])],
+            std::slice::from_ref(&stopped),
+        ]);
+        let judge_one = |pr: &Record, n: usize, main: &dyn Fn(usize) -> Record| {
+            let cmp = compare(
+                &b,
+                &BTreeMap::from([("a".to_owned(), pr.clone())]),
+                &SameSources,
+            );
+            assert_eq!(cmp.candidates.len(), 1);
+            judge(&b, &SameSources, &cmp.candidates[0], &pairs(n, pr, main)).unwrap()
+        };
+        // More todo in every PR replay; main's never finish. Nothing to
+        // compare with: more replays, then not blamed.
+        let more_todo = finished_rec("a", 44, &[]);
+        let c = judge_one(&more_todo, 5, &|_| stopped.clone());
+        assert_eq!((c.pr_bad, c.base_runs, c.decision), (5, 0, None));
+        let c = judge_one(&more_todo, 20, &|_| stopped.clone());
+        assert_eq!(
+            (c.pr_bad, c.base_runs, c.decision),
+            (20, 0, Some(Decision::Clear))
+        );
+        // Main's finish one time in four, with as many todo: same thing.
+        let c = judge_one(&more_todo, 20, &|i| {
+            if i % 4 == 0 {
+                finished_rec("a", 44, &[])
+            } else {
+                stopped.clone()
+            }
+        });
+        assert_eq!(
+            (c.base_bad, c.base_runs, c.decision),
+            (5, 5, Some(Decision::Clear))
+        );
+        // Main's finish one time in four *without* them: the PR added them.
+        let c = judge_one(&more_todo, 20, &|i| {
+            if i % 4 == 0 {
+                finished_rec("a", 40, &[])
+            } else {
+                stopped.clone()
+            }
+        });
+        assert_eq!(
+            (c.base_bad, c.base_runs, c.decision),
+            (0, 5, Some(Decision::Reject))
+        );
+        // A new failing check: main's unfinished replays are no excuse.
+        let fails = rec("a", State::Fail, &[("a.c:5", 1)]);
+        let c = judge_one(&fails, 5, &|_| stopped.clone());
+        assert_eq!(
+            (c.pr_bad, c.base_runs, c.decision),
+            (5, 5, Some(Decision::Reject))
+        );
+    }
+
+    /// `no_flake_rate_blocks_identical_builds` for reach candidates: both
+    /// builds show the signal at rate `p` when they finish, and main's
+    /// replays finish at rate `f` (the PR's always do, which is the worst
+    /// case: it is what a PR that fixes a crash or a timeout looks like).
+    #[test]
+    fn no_flake_rate_blocks_a_build_that_finishes_more_often() {
+        let (n1, n2) = (FIRST_ROUND as usize, (SECOND_ROUND - FIRST_ROUND) as usize);
+        // `decide_observed` at `n` PR replays, indexed [pr bad][main
+        // finished][main bad].
+        let table = |n: u32| -> Vec<Vec<Vec<Decision>>> {
+            (0..=n)
+                .map(|a| {
+                    (0..=n)
+                        .map(|m| (0..=m).map(|b| decide_observed(n, a, m, b)).collect())
+                        .collect()
+                })
+                .collect()
+        };
+        let (first, last) = (table(FIRST_ROUND), table(SECOND_ROUND));
+        let pmf = |n: usize, rate: f64| -> Vec<f64> {
+            (0..=n)
+                .map(|k| binomial(n as u32, k as u32, rate))
+                .collect()
+        };
+        for f in [0.1, 0.3, 0.6, 0.9] {
+            let (m1, m2) = (pmf(n1, f), pmf(n2, f));
+            for p in [0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98] {
+                let (pa1, pa2) = (pmf(n1, p), pmf(n2, p));
+                // Main's bad count among `m` replays that finished.
+                let shown: Vec<Vec<f64>> = (0..=n2).map(|m| pmf(m, p)).collect();
+                let mut total = 0.0;
+                for a in 0..=n1 {
+                    for m in 0..=n1 {
+                        for b in 0..=m {
+                            let seen = pa1[a] * m1[m] * shown[m][b];
+                            match first[a][m][b] {
+                                Decision::Reject => total += seen,
+                                Decision::Clear => {}
+                                Decision::More => {
+                                    for a2 in 0..=n2 {
+                                        for mm in 0..=n2 {
+                                            for b2 in 0..=mm {
+                                                if last[a + a2][m + mm][b + b2] == Decision::Reject
+                                                {
+                                                    total +=
+                                                        seen * pa2[a2] * m2[mm] * shown[mm][b2];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    total < P_REJECT,
+                    "finish rate {f}, flake rate {p}: blocked with probability {total}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newly_finished_files_are_reported() {
+        let stopped = rec("a", State::Timeout, &[]);
+        let b = baseline(&[&[stopped, rec("b", State::Pass, &[])]]);
+        let first = BTreeMap::from([(
+            String::new(),
+            pr(vec![
+                finished_rec("a", 44, &["a.c:9"]),
+                rec("b", State::Pass, &[]),
+            ]),
+        )]);
+        let a = assess(&b, &first, &BTreeMap::new(), &SameSources).unwrap();
+        assert_eq!(a.verdict(), Verdict::Pass);
+        assert_eq!(
+            a.newly_finished,
+            [NewlyFinished {
+                trial: "a".into(),
+                executed: 10,
+                todo: 44,
+                skips: 1
+            }]
+        );
     }
 
     #[test]
